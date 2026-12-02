@@ -55,6 +55,28 @@ unsigned collider_stress_phase=0;uint32_t collider_stress_original=0;
 uint64_t carry_pickups_complete_frame=0;
 bool env_present(const char* name){auto value=getenv(name);return value && *value;}
 bool env_requested(const char* name){auto value=getenv(name);return value && *value && std::string(value)!="0";}
+// The driver's actor follows the seat, which can sit below a walking player's
+// centre even on level ground. Record a foot route outside the vehicle body.
+std::optional<BotPoint> vehicle_follow_ground(PPCContext& context,uint32_t driver,const BotPoint& follower,float radius){
+    const auto car=mem_read32(driver+0x6C4);
+    if(!presentation_readable(car,0x164) || mem_read32(car+0x160)!=driver)return {};
+    const auto type=mem_read32(car+0x48);
+    if(type!=0x80225568u && type!=0x80224320u)return {}; // Jeep or combine
+    BotPoint at{};
+    for(unsigned i=0;i<3;++i)at[i]=u2f(mem_read32(car+0x20+i*4));
+    const float dx=follower[0]-at[0],dz=follower[2]-at[2],distance=std::hypot(dx,dz);
+    if(distance>.01f){
+        at[0]+=4.f*dx/distance;
+        at[2]+=4.f*dz/distance;
+    }
+    auto above=at,below=at;above[1]+=1.5f;below[1]-=3.f;
+    std::optional<ssne::NativeSegmentHit> floor;
+    std::string error;
+    if(!ssne::native_world_segment(context,above,below,floor,error) ||
+       !floor || !static_movement_contact(*floor) || floor->normal[1]<.725f)return {};
+    at[1]=floor->position[1]+radius/floor->normal[1]+.02f;
+    return at;
+}
 bool local_weapon_view_active(const EntityState& own,const Participant& participant,uint32_t actor){
     if(!participant.connected || !participant.ready || participant.afk || participant.spectator || participant.id!=own.owner ||
        !presentation_readable(actor,0x790) || mem_read32(actor+0x48)!=0x802121E8u ||
@@ -903,7 +925,8 @@ void NativeSession::update_afk_controls(PPCContext& context,uint64_t tick,const 
     const auto now=std::chrono::steady_clock::now();if(now<afk_next_decision_)return;afk_next_decision_=now+std::chrono::milliseconds(125);
     const auto previous_inputs=afk_inputs_;
     afk_inputs_={};
-    const auto sample=native_.capture(tick);if(!sample.error.empty())return;
+    const auto sample=native_.capture_for_bots(tick);if(!sample.error.empty())return;
+    const auto bot_slots=server_->bot_mask();
     if(afk_epoch_!=sample.epoch){afk_epoch_=sample.epoch;afk_bots_={};game_bots_={};afk_native_active_={};afk_respawn_wait_={};}
     std::array<const EntityState*,max_players> actors{};
     for(const auto& [id,entity]:sample.entities)if(entity.kind==EntityKind::Player){const auto slot=std::get<int64_t>(entity.properties.at("player_slot"));if(slot>=0 && slot<max_players)actors[slot]=&entity;}
@@ -947,7 +970,13 @@ void NativeSession::update_afk_controls(PPCContext& context,uint64_t tick,const 
         const auto leader_mode=mem_read32(world.host.id+0x344);
         const bool leader_mode_valid=leader_mode>=0x80000000u && leader_mode<=ssne::guest_ram_end()-0x38;
         const bool leader_swimming=leader_mode_valid && mem_read32(leader_mode)==ssne::game_address(0x80211030u);
-        const bool leader_grounded=leader_swimming || (leader_mode_valid && mem_read32(leader_mode+4)==0 && mem_read32(world.host.id+0x6D0)!=0);
+        bool leader_grounded=leader_swimming || (leader_mode_valid && mem_read32(leader_mode+4)==0 && mem_read32(world.host.id+0x6D0)!=0);
+        if(sample.mode==1 && leader!=actor && !swimming && mem_read32(world.host.id+0x340)==3){
+            const auto radius=ssne::native_player_collision_radius(native_actor);
+            const auto ground=radius?vehicle_follow_ground(context,world.host.id,p,*radius):std::nullopt;
+            leader_grounded=ground.has_value();
+            if(ground)world.host.position=*ground;
+        }
         std::array<bool,12> usable{};std::array<int,12> stock{};
         for(unsigned weapon=0;weapon<12;++weapon){std::string why;auto ammo=native_owned_primary_ammo(context,native_actor,weapon,why);if(ammo){stock[weapon]=*ammo;usable[weapon]=*ammo>0;}}
         float acquisition_range=bot_perception_range(usable);
@@ -975,7 +1004,8 @@ void NativeSession::update_afk_controls(PPCContext& context,uint64_t tick,const 
                 log_("[coop-afk-sight] slot="+std::to_string(slot)+" target="+std::to_string(address)+" distance="+std::to_string(distance)+" range="+std::to_string(acquisition_range)+" query_valid="+std::to_string(query_valid)+" obstructed="+std::to_string(bool(obstruction))+" visible="+std::to_string(visible));
             }
         }
-        if(server_->bot_mask()&(1u<<slot))for(const auto& [id,enemy]:sample.entities)if(auto parts=enemy.properties.find("boss_weakpoints");parts!=enemy.properties.end()){
+        const bool automated=(bot_slots&(1u<<slot))!=0;
+        if(automated)for(const auto& [id,enemy]:sample.entities)if(auto parts=enemy.properties.find("boss_weakpoints");parts!=enemy.properties.end()){
             const auto& v=std::get<std::vector<float>>(parts->second);
             for(unsigned i=0;i<16;++i)if(v[i*7] && v[i*7+1]==1 && v[i*7+3]>0){
                 const BotPoint q{v[i*7+4],v[i*7+5],v[i*7+6]};if(bot_distance(p,q)>acquisition_range)continue;
@@ -1017,7 +1047,7 @@ void NativeSession::update_afk_controls(PPCContext& context,uint64_t tick,const 
         };
         auto route_clear=[&](const std::array<float,3>& goal){
             const float distance=std::hypot(goal[0]-p[0],goal[2]-p[2]);
-            if(distance<.15f || distance>((server_->bot_mask()&(1u<<slot))?65.f:12.f))return false;
+            if(distance<.15f || distance>(automated?65.f:12.f))return false;
             const auto radius=ssne::native_player_collision_radius(world.client.id);if(!radius)return false;
             const float limit=walking_step_limit(*radius);
             if(std::abs(goal[1]-p[1])>limit)return false;

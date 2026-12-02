@@ -105,6 +105,7 @@ struct GpuFrame {
     uint32_t movie = 0;  // decoded movie rectangle in this display copy
     uint64_t seq = 0;
     float wide = 1.0f;  // widescreen factor this frame was rendered with
+    uint32_t vehicle_draw_us = 0;  // local presentation timing, never serialized
     std::vector<GpuCmd> cmds;
     std::vector<GpuState> states;
     std::vector<uint8_t, NoInitAlloc<uint8_t>> vtx;

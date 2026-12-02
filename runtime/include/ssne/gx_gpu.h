@@ -18,6 +18,8 @@ struct RenderLookSample {
 };
 
 void gpu_set_nonblocking_frames(bool enabled);
+void gpu_note_vehicle_draw(uint32_t monotonic_us);
+uint32_t gpu_presented_vehicle_draw();
 void gpu_renderer_set_player_views(bool enabled);
 bool gpu_renderer_player_views_active();
 void gx_use_gpu(bool on);    // choose the renderer before boot (default: software)

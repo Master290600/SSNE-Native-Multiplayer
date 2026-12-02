@@ -152,9 +152,23 @@ void keep_the_first_step_around_a_tight_bend(){
     const auto next=nav.step(start,goal,probe,54);
     require(next==first,"A short corner waypoint was discarded before the follower took its first step");
 }
+void cross_vehicle_trail_between_decisions(){
+    const BotPoint first{2,1,0},next{4,1,0},latest{8,1,0};
+    auto setup=[&](const BotPoint& previous,const BotPoint& current) {
+        CompanionBot bot;
+        auto state=bot.checkpoint();
+        state.previous=previous;state.moving=true;state.trail={first,next,latest};
+        require(bot.restore_checkpoint(state),"Could not set up a moving follower");
+        return bot.follow_goal(current,latest,true,[](auto&){return false;}).position;
+    };
+    require(setup({1,1,0},{2.9f,1,0})==next,"Follower turned back to an already crossed breadcrumb");
+    require(setup({1,3,0},{2.9f,3,0})==first,"Crossing above another floor skipped its ground breadcrumb");
+    require(setup({-10,1,0},{2.9f,1,0})==first,"Teleport consumed a breadcrumb outside the walked interval");
+}
 }
 int main(){
     try{
+        cross_vehicle_trail_between_decisions();
         airborne_samples_are_not_routes();
         repeated_jump_corner_follow();
         supported_detour_survives_airborne_goal();

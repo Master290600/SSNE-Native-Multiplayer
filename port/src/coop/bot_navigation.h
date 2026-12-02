@@ -6,6 +6,7 @@
 #include <optional>
 #include <queue>
 #include <cmath>
+#include <chrono>
 #include <algorithm>
 #include <functional>
 namespace port::coop {
@@ -54,7 +55,8 @@ public:
     }
     size_t explored()const{return nodes_.size();}
     BotPoint step(const BotPoint& start,const BotPoint& requested_goal,
-        const std::function<std::optional<BotPoint>(const BotPoint&,const BotPoint&)>& probe,unsigned budget=8,bool goal_supported=true){
+        const std::function<std::optional<BotPoint>(const BotPoint&,const BotPoint&)>& probe,unsigned budget=8,bool goal_supported=true,
+        std::chrono::steady_clock::time_point deadline=std::chrono::steady_clock::time_point::max()){
         if(!valid(start) || !valid(requested_goal) || !probe || !budget)return start;
         // The native caller owns support/floor evidence. During a jump, retain
         // the last supported goal and the checked detour instead of chasing Y,
@@ -79,8 +81,13 @@ public:
         }
         advancing_=false;
         --budget; // reserve one query to validate the actual movement edge
+        const unsigned initial_budget=budget;
         ++search_age_;
         while(!solved_ && budget && !open_.empty() && nodes_.size()<2048){
+            // A single edge can span several stair treads. Finish the current
+            // edge, then leave the rest of the frontier for the next decision.
+            if(budget!=initial_budget && deadline!=std::chrono::steady_clock::time_point::max() &&
+               std::chrono::steady_clock::now()>=deadline)break;
             const auto i=open_.top().i;
             if(nodes_[i].closed){open_.pop();continue;}
             if(bot_distance(nodes_[i].p,target_)<cell_*.8f){best_=i;solved_=true;break;}

@@ -43,12 +43,18 @@ bool extra_loadouts_initialized=false;
 std::map<uint32_t,uint32_t> pickup_flags;
 std::map<uint32_t,unsigned> view_owners;
 std::array<PadState,8> pads;
-// PAL's wheeled-vehicle camera has two four-sample histories and one 3x4
-// output matrix. The console stores all three in one global block.
-constexpr uint32_t wheeled_camera_history=0x802ACD80u;
+// The console stores two four-sample histories and the output matrix in a
+// shared block. Keep a separate history for each driver's chase camera.
+uint32_t wheeled_camera_history=0;
+using FollowPose=std::array<float,6>; // world-space eye and forward vector
 struct DriverCamera {
     uint32_t car=0;
     std::array<uint8_t,0x90> history{};
+    std::array<FollowPose,5> ticks{};
+    FollowPose last{};
+    double phase=0; // fraction of a 60 Hz interval since ticks[0]
+    double frame_span=0;
+    bool sampled=false;
 };
 std::array<DriverCamera,8> driver_cameras{};
 std::array<uint32_t,8> known_player_actors{};
@@ -1103,37 +1109,144 @@ PPCFunc vehicle_reference_table_original=nullptr;
 PPCFunc vehicle_config_read_original=nullptr;
 PPCFunc vehicle_model_view_original=nullptr;
 PPCFunc wheeled_enter_original=nullptr,wheeled_follow_original=nullptr,wheeled_view_original=nullptr;
+uint32_t wheeled_enter=0,wheeled_follow=0,wheeled_view=0;
+int driver_slot(uint32_t actor){
+    if(!valid(actor,0x790) || mem_read32(actor+0x48)!=game_address(0x80212268u))return -1;
+    const unsigned slot=mem_read32(actor+(configured?0x17Cu:0x178u));
+    return slot<(configured?roster:4u)?int(slot):-1;
+}
+// Index zero denotes the latest output's matrix, 1..4 the native FIFO.
+uint32_t follow_component(unsigned index,unsigned component){
+    const unsigned axis=component%3;
+    if(index==0)return wheeled_camera_history+0x60+axis*16+(component<3?12:8);
+    return wheeled_camera_history+(component<3?0:0x30)+(index-1)*12+axis*4;
+}
+FollowPose read_follow_pose(unsigned index){
+    FollowPose pose;
+    for(unsigned i=0;i<pose.size();++i)pose[i]=u2f(mem_read32(follow_component(index,i)));
+    return pose;
+}
+FollowPose blend_follow(const FollowPose& a,const FollowPose& b,double fraction){
+    FollowPose result;
+    for(unsigned i=0;i<result.size();++i)result[i]=a[i]+(b[i]-a[i])*float(fraction);
+    return result;
+}
+FollowPose past_follow(const DriverCamera& camera,double age){
+    if(age<=0)return camera.last;
+    if(age<camera.phase)return blend_follow(camera.last,camera.ticks[0],age/camera.phase);
+    const double offset=std::min(age-camera.phase,4.0);
+    const unsigned i=unsigned(offset);
+    return blend_follow(camera.ticks[i],camera.ticks[std::min(i+1,4u)],offset-i);
+}
+void prepare_follow(DriverCamera& camera,double span){
+    if(!camera.sampled){
+        for(unsigned i=0;i<camera.ticks.size();++i)camera.ticks[i]=read_follow_pose(i);
+        camera.last=camera.ticks[0];
+        camera.phase=0;
+        camera.sampled=true;
+    }
+    // The guest shifts three rows, inserts the previous output and then
+    // calculates collision, camera aim and its new orthonormal matrix.
+    for(unsigned i=0;i<4;++i){
+        const auto pose=past_follow(camera,double(i+1)-span);
+        for(unsigned c=0;c<pose.size();++c)mem_write32(follow_component(i,c),f2u(pose[c]));
+    }
+}
+void commit_follow(DriverCamera& camera,double span){
+    const auto next=read_follow_pose(0);
+    const auto total=camera.phase+span;
+    const auto elapsed=unsigned(total);
+    for(unsigned i=1;i<=elapsed;++i){
+        std::move_backward(camera.ticks.begin(),camera.ticks.end()-1,camera.ticks.end());
+        camera.ticks[0]=blend_follow(camera.last,next,(i-camera.phase)/span);
+    }
+    camera.phase=total-elapsed;
+    camera.last=next;
+}
 DriverCamera* driving_camera(uint32_t car){
-    if(!configured || !valid(car,0x164))return nullptr;
+    if(!valid(car,0x164))return nullptr;
     const auto driver=mem_read32(car+0x160);
-    const int slot=actor_slot(driver);
-    if(slot<0 || driver_cameras[slot].car!=car || mem_read32(driver+0x6C4)!=car)return nullptr;
-    return &driver_cameras[slot];
+    const int slot=driver_slot(driver);
+    if(slot<0 || mem_read32(driver+0x6C4)!=car)return nullptr;
+    auto& camera=driver_cameras[slot];
+    if(camera.car!=car){
+        if(configured)return nullptr;
+        camera={};
+        camera.car=car;
+    }
+    return &camera;
 }
 void enter_wheeled_vehicle(PPCContext& c){
     const auto car=c.r[3];
-    const int slot=configured?actor_slot(c.r[4]):-1;
-    ssne_call_original(c,0x801728B4u,wheeled_enter_original);
+    const int slot=driver_slot(c.r[4]);
+    ssne_call_original(c,wheeled_enter,wheeled_enter_original);
     // Enter seeds the native history at this vehicle's current position.
     // An unsuccessful Use must keep the existing driver's saved history.
     if(slot>=0 && c.r[3]){
         auto& camera=driver_cameras[slot];
+        camera={};
         camera.car=car;
         std::memcpy(camera.history.data(),host_ptr(wheeled_camera_history),camera.history.size());
     }
 }
 void follow_wheeled_vehicle(PPCContext& c){
     auto* camera=driving_camera(c.r[3]);
-    if(camera)std::memcpy(host_ptr(wheeled_camera_history),camera->history.data(),camera->history.size());
-    ssne_call_original(c,0x80173AD0u,wheeled_follow_original);
-    if(camera)std::memcpy(camera->history.data(),host_ptr(wheeled_camera_history),camera->history.size());
+    if(!camera){
+        ssne_call_original(c,wheeled_follow,wheeled_follow_original);
+        return;
+    }
+    if(configured)std::memcpy(host_ptr(wheeled_camera_history),camera->history.data(),camera->history.size());
+    const double span=double(u2f(mem_read32(c.r[13]-0x7A08u)))*60.0;
+    const int limit=frame_limit();
+    const bool sample=(limit==0 || limit>60) && span>0 && span<=4;
+    // The chase solve is at the start of vehicle update. Its socket has
+    // advanced by the previous step; this frame's drive step is still ahead.
+    const double elapsed=camera->sampled?camera->frame_span:span;
+    if(sample)prepare_follow(*camera,elapsed);
+    else camera->sampled=false;
+    ssne_call_original(c,wheeled_follow,wheeled_follow_original);
+    if(sample)commit_follow(*camera,elapsed);
+    camera->frame_span=span;
+    if(configured)std::memcpy(camera->history.data(),host_ptr(wheeled_camera_history),camera->history.size());
+}
+void present_follow(uint32_t matrix,const DriverCamera& camera){
+    // During the native 60 Hz render the chase pose precedes the drawn car
+    // by one drive step. Sample that same instant between the collision-
+    // tested native outputs, independently of the size of this frame.
+    const auto pose=past_follow(camera,1-camera.frame_span);
+    std::array<float,3> forward={pose[3],pose[4],pose[5]};
+    std::array<float,3> up;
+    for(unsigned i=0;i<3;++i)up[i]=u2f(mem_read32(matrix+i*16+4));
+    const auto cross=[](const auto& a,const auto& b){
+        return std::array<float,3>{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};
+    };
+    const auto normalize=[](auto& v){
+        const float n=std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
+        if(!(n>1e-5f))return false;
+        for(auto& x:v)x/=n;
+        return true;
+    };
+    if(!normalize(forward))return;
+    auto right=cross(up,forward);
+    if(!normalize(right))return;
+    up=cross(forward,right);
+    for(unsigned i=0;i<3;++i){
+        mem_write32(matrix+i*16,f2u(right[i]));
+        mem_write32(matrix+i*16+4,f2u(up[i]));
+        mem_write32(matrix+i*16+8,f2u(forward[i]));
+        mem_write32(matrix+i*16+12,f2u(pose[i]));
+    }
 }
 void read_wheeled_vehicle_view(PPCContext& c){
     // The original getter ignores its vehicle and reads only the final
     // matrix. Restore that driver's result before the player's camera reads it.
-    if(auto* camera=driving_camera(c.r[3]))
+    const auto output=c.r[4];
+    auto* camera=driving_camera(c.r[3]);
+    if(configured && camera)
         std::memcpy(host_ptr(wheeled_camera_history+0x60),camera->history.data()+0x60,0x30);
-    ssne_call_original(c,0x80173AA8u,wheeled_view_original);
+    ssne_call_original(c,wheeled_view,wheeled_view_original);
+    if(camera && camera->sampled && camera->frame_span<1 && valid(output,0x30) &&
+       output!=wheeled_camera_history+0x60)present_follow(output,*camera);
 }
 std::map<uint32_t,std::vector<uint8_t>> vehicle_configs;
 void select_party_vehicle_model(PPCContext& c){
@@ -1173,18 +1286,28 @@ void reserve_party_vehicle_references(PPCContext& c){
     ssne_call_original(c,0x80151400u,vehicle_reference_table_original);
 }
 }
+void native_install_vehicle_camera(uint32_t vehicle_update){
+    const auto* enter=ssne_find_func(vehicle_update+0x1F6Cu);
+    const auto* follow=ssne_find_func(vehicle_update+0x3188u);
+    const auto* view=ssne_find_func(vehicle_update+0x3160u);
+    if(!enter || !follow || !view)return;
+    const auto hi=mem_read32(follow->address+0x18),lo=mem_read32(follow->address+0x20);
+    const uint32_t history=(hi<<16)+int16_t(lo);
+    if((hi>>16)!=0x3D20 || (lo>>16)!=0x3AA9 || !valid(history,0x90) ||
+       mem_read32(enter->address+0x64)!=(0x396B0000u|uint16_t(history)) ||
+       mem_read32(view->address+0x10)!=(0x38630000u|uint16_t(history+0x60)))return;
+    wheeled_camera_history=history;
+    wheeled_enter=enter->address;wheeled_enter_original=enter->func;
+    wheeled_follow=follow->address;wheeled_follow_original=follow->func;
+    wheeled_view=view->address;wheeled_view_original=view->func;
+    ssne_install_hook(wheeled_enter,enter_wheeled_vehicle);
+    ssne_install_hook(wheeled_follow,follow_wheeled_vehicle);
+    ssne_install_hook(wheeled_view,read_wheeled_vehicle_view);
+}
 void native_party_install_occupancy_hooks(){
     install_secondary_player_filter();
     if(occupied_spheres_original)return;
-    const auto* enter=ssne_find_func(0x801728B4u);
-    const auto* follow=ssne_find_func(0x80173AD0u);
-    const auto* view=ssne_find_func(0x80173AA8u);
-    if(enter && follow && view && mem_read32(0x80172918u)==0x396BCD80u &&
-       mem_read32(0x80173AF0u)==0x3AA9CD80u && mem_read32(0x80173AB8u)==0x3863CDE0u){
-        wheeled_enter_original=enter->func;ssne_install_hook(enter->address,enter_wheeled_vehicle);
-        wheeled_follow_original=follow->func;ssne_install_hook(follow->address,follow_wheeled_vehicle);
-        wheeled_view_original=view->func;ssne_install_hook(view->address,read_wheeled_vehicle_view);
-    }
+    native_install_vehicle_camera(0x80170948u);
     const auto* select_model=ssne_find_func(0x80005850u);
     if(select_model && mem_read32(select_model->address)==0x90830050u){
         vehicle_model_view_original=select_model->func;

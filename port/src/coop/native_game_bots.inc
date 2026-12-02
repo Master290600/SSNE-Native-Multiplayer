@@ -1,6 +1,5 @@
 // Runs only on the authoritative guest thread. Goals never write positions,
 // inventory, damage or objective ownership: the original game handles these.
-const bool automated=(server_->bot_mask()&(1u<<slot))!=0;
 const bool cooperative=sample.mode==1;
 auto& brain=game_bots_[slot];
 if(brain.player!=controls[slot].id){brain={};brain.player=controls[slot].id;afk_bots_[slot]={};}
@@ -230,7 +229,9 @@ if(automated || human_route){
         movement_waypoint=goal;
         if(brain.navigation.explored())brain.navigation={};
     }else if(!movement_waypoint){
-        movement_waypoint=brain.navigation.step(p,goal,probe,automated ? 48 : 24,goal_supported);
+        const auto deadline=automated ? std::chrono::steady_clock::now()+std::chrono::milliseconds(1)
+                                      : std::chrono::steady_clock::time_point::max();
+        movement_waypoint=brain.navigation.step(p,goal,probe,automated ? 48 : 24,goal_supported,deadline);
     }
     // The AFK player keeps aiming relative to the actual human and sees the
     // real separation for combat. Only its movement uses the checked waypoint.

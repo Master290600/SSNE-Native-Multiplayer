@@ -226,11 +226,26 @@ uint64_t full_texture_hash(const Source& source, uint32_t size) {
     return hash;
 }
 
+// uzi_hair includes the atlas gutter on all four edges (texel centres 0..65).
+// With the original additive HUD material, the coloured gutter becomes a box.
+// Clear only those texels, on decode, leaving the rings and other sprites intact.
+void clear_uzi_crosshair_gutter(Texture& texture, const Source& source, uint32_t fmt) {
+    if (fmt != 14 || texture.w != 256 || texture.h != 256 || source.h(0) != 0x42a7 ||
+        full_texture_hash(source, 32768) != 0x87a8102f73618916ull) return;
+
+    constexpr int last = 65;
+    for (int i = 0; i <= last; ++i) {
+        texture.rgba[i] = texture.rgba[last * texture.w + i] = 0;
+        texture.rgba[i * texture.w] = texture.rgba[i * texture.w + last] = 0;
+    }
+}
+
 void decode_texture(Texture& texture, const Source& source, uint32_t fmt, int w, int h,
                     uint32_t tlut, int levels) {
     texture.w = w;
     texture.h = h;
     decode(source, fmt, w, h, tlut, texture.rgba);
+    clear_uzi_crosshair_gutter(texture, source, fmt);
     auto offset = data_size(fmt, w, h);
     for (int level = 1; level <= levels; ++level) {
         const int mip_w = std::max(1, w >> level), mip_h = std::max(1, h >> level);

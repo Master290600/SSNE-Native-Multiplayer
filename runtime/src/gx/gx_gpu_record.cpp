@@ -35,6 +35,7 @@ namespace {
 bool g_enabled = false;
 std::atomic<bool> g_nonblocking_frames{false};
 uint64_t g_frame_seq = 0;
+std::atomic<uint32_t> g_vehicle_draw_us{0};
 uint64_t g_next_copy_id = 1;
 
 std::mutex g_q_mutex;
@@ -367,6 +368,7 @@ void submit_frame() {
     place_hud(*R);
     if (!R->cur) return;
     R->cur->seq = ++g_frame_seq;
+    R->cur->vehicle_draw_us = g_vehicle_draw_us.load(std::memory_order_relaxed);
     R->cur->wide = R->cur->local_camera ? widescreen() : widescreen_frame_factor();
     gpu_capture_frame(*R->cur);
     R->state_index = ~0u;
@@ -763,6 +765,7 @@ void gpu_recycle_frame(std::unique_ptr<GpuFrame> f) {
     f->kept.clear();
     f->movie = 0;
     f->local_camera = false;
+    f->vehicle_draw_us = 0;
     f->seq = 0;
     f->wide = 1.0f;
     std::lock_guard<std::mutex> lk(g_pool_mutex);
@@ -791,6 +794,9 @@ void gpu_set_enabled(bool on) { g_enabled = on; }
 } // namespace ssne::gx
 
 namespace ssne {
+void gpu_note_vehicle_draw(uint32_t monotonic_us) {
+    gx::g_vehicle_draw_us.store(monotonic_us,std::memory_order_relaxed);
+}
 uint64_t gpu_dropped_frames() {
     std::lock_guard<std::mutex> lk(gx::g_q_mutex);
     return gx::g_dropped;

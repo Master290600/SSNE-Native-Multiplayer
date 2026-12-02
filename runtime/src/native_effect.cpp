@@ -522,15 +522,22 @@ void shot_hook(PPCContext& c) {
     const auto step_owner=authoritative && !presenting && (c.lr==0x800B7CCCu || c.lr==0x800B7D2Cu)?native_notice_owner(step_controller,0x174):std::nullopt;
     bool capture_step=step_owner && c.r[4]==0;
     if(capture_step){step.variant=*step_owner;const auto actor=mem_read32(native_party_registry()+*step_owner*4);for(unsigned i=0;i<3;++i)step.values[i]=u2f(mem_read32(actor+0x20+i*4));std::string why;capture_step=validate_native_feedback(step,why);}
-    if(capture_step && player_death_voice){
+    if(capture_step){
         const bool local=int(*step_owner)==netplay_local_player();
         if(local)ssne_call_original(c,0x8010E7B0,original_shot);
         else{
             c.r[4]=mem_read32(native_party_registry()+*step_owner*4)+0x20;
-            play_limited_spatial_voice(c,SpatialSoundRange::Combat);
+            play_limited_spatial_voice(c,player_death_voice?SpatialSoundRange::Combat:SpatialSoundRange::Movement);
         }
         {std::lock_guard lock(effect_mutex);step.sequence=++feedback_sequence;retain_native_event(feedback_events,step);}
-        trace_player_death_voice("host",step,c.r[3],!local);
+        if(player_death_voice)trace_player_death_voice("host",step,c.r[3],!local);
+        else if(getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_COOP_TRACE_LIFETIMES")){
+            track_shot_voice(c.r[3],0x200000000ull+step.sequence);
+            log_message("[coop-player-movement-sound-host] sequence="+std::to_string(step.sequence)+
+                        " slot="+std::to_string(step.variant)+" code="+std::to_string(step.code)+
+                        " x="+std::to_string(step.values[0])+" y="+std::to_string(step.values[1])+
+                        " z="+std::to_string(step.values[2])+" local="+std::to_string(local));
+        }
         return;
     }
     NativeWeaponShot shot;uint32_t table=0;bool known=false;unsigned instance_register=31;
@@ -576,7 +583,6 @@ void shot_hook(PPCContext& c) {
         log_message("[coop-feedback-host] sequence="+std::to_string(secret.sequence)+
                     " kind=0 code="+std::to_string(secret.code));
     }
-    if(capture_step){std::lock_guard lock(effect_mutex);step.sequence=++feedback_sequence;retain_native_event(feedback_events,step);}
     if(capture){std::lock_guard lock(effect_mutex);shot.sequence=++shot_sequence;shot.order=++audio_order;if(shot.cue_sound && int32_t(c.r[3])>=0)host_cue_voices[c.r[3]]=shot.sequence;if(!shot.cue_sound && (shot.weapon==1 || shot.weapon==3 || shot.weapon==6))weapon_shot_ids[instance]=shot.sequence;retain_native_event(shots,shot);track_shot_voice(c.r[3],shot.sequence);log_message(std::string(shot.cue_sound?"[coop-weapon-cue-host] sequence=":"[coop-weapon-shot-host] sequence=")+std::to_string(shot.sequence)+" slot="+std::to_string(shot.slot)+" voice="+std::to_string(int32_t(c.r[3]))+" x="+std::to_string(shot.position[0])+" y="+std::to_string(shot.position[1])+" z="+std::to_string(shot.position[2])+" weapon="+std::to_string(shot.weapon)+" cue_sound="+std::to_string(shot.cue_sound)+" order="+std::to_string(shot.order));}
 }
 void enemy_spawn_sound_hook(PPCContext& c) {
@@ -1141,6 +1147,7 @@ bool play_native_feedback(PPCContext& context,const NativeFeedbackEvent& e,std::
             if(play_non_positional)ssne_call(call,0x8010E7B0);
             else if(e.kind==5)play_limited_spatial_voice(call,SpatialSoundRange::Pickup);
             else if(death_voice || has_enemy_sound(e))play_limited_spatial_voice(call,SpatialSoundRange::Combat);
+            else if(e.kind==10)play_limited_spatial_voice(call,SpatialSoundRange::Movement);
             else ssne_call(call,0x8010E86C);
         }
         // Opt-in diagnostics record the actual decoded and panned samples.

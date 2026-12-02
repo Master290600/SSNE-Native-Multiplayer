@@ -188,7 +188,7 @@ On top of Silly ReEncounter 1.01 (details in [data/release/CHANGELOG.txt](data/r
 
 - **Linux version**: native launcher and game, built with the system's compiler.
 - **In-engine cutscenes** show the cutscene instead of a frozen gameplay frame.
-- **The jeep** keeps driving at high frame rate limits (vehicles run at 60 fps); Space no longer exits it. Native co-op hosts retain vehicle gameplay input; fire and jump do not become the use/exit action.
+- **Vehicles** use the chosen gameplay frame limit, including Unlimited. The jeep and combine advance their wheel physics on short frames. E exits the vehicle, and fire and jump keep their gameplay bindings.
 - **Menu animations** no longer speed up above 60 fps.
 - **Faster** (1.1): graphics processing on its own thread, texture coordinates and lighting on the GPU, a faster
   vertex path and a profile-optimized engine: about two and a half times the frame rate where the CPU is the limit.

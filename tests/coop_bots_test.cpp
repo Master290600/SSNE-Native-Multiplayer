@@ -27,6 +27,18 @@ int main(){
     check(!host.remove_bot(human.status().player),"remove bot discarded human");
     const auto id=host.participants()[1].id;check(host.remove_bot(id) && !host.remove_bot(id),"bot identity generation");
     human.stop();host.stop();
+    {
+        BotNavigation sliced;
+        const BotPoint start{0,1,0},goal{16,1,0};
+        unsigned probes=0;
+        auto clear=[&](const BotPoint&,const BotPoint& next){++probes;return std::optional(next);};
+        const auto expired=std::chrono::steady_clock::time_point::min();
+        sliced.step(start,goal,clear,48,true,expired);
+        check(probes==1 && sliced.explored()==2,"late navigation slice must complete one edge");
+        const auto previous=sliced.explored();
+        for(unsigned i=0;i<8;++i)sliced.step(start,goal,clear,48,true,expired);
+        check(sliced.explored()>previous,"navigation resumed without discarding its frontier");
+    }
     BotNavigation nav;BotPoint start{0,1,0},goal{15,1,0};unsigned probes=0;bool crossed=false;
     auto probe=[&](const BotPoint& a,const BotPoint& b)->std::optional<BotPoint>{++probes;
         // A wall at x=5 with its only gap beyond z=7.5. Check whole edge.

@@ -83,6 +83,15 @@ void perf_scene_fixture_frame(PPCContext& context,uint64_t frame){
         }
         out<<",\"body_proxy\":"<<proxy<<",\"body_mask\":";
         if(readable(proxy,0x20) && readable(model,0xB0) && mem_read32(model)==0x8021D668u)out<<mem_read32(proxy+0x18);else out<<"null";
+        if(boss_observer && !strcmp(boss_observer,"1")){
+            out<<",\"body_meshes\":[";
+            for(unsigned part=0;part<2;++part){
+                const auto mesh=readable(proxy,8)?mem_read32(proxy+4*part):0u;
+                if(part)out<<',';
+                out<<ssne::perf::quote(readable(mesh,0x20)?ssne::native_static_model_name(mem_read32(mesh+0x1C)):std::string{});
+            }
+            out<<']';
+        }
         out<<",\"expected_body_mask\":"<<mem_read32(actor+0x170)<<'}';
     }
     out<<"],\"boss_hud\":";

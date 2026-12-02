@@ -120,6 +120,7 @@ int g_fxaa_w = 0, g_fxaa_h = 0;
 GLuint g_final_tex = 0, g_final_fbo = 0;  // what the port presents (output, or its FXAA version)
 int g_out_w = 0, g_out_h = 0;
 uint64_t g_out_seq = 0;
+uint32_t g_presented_vehicle_draw = 0;
 float g_out_wide = 1.0f;
 GLuint g_vao = 0, g_vbo = 0, g_ibo = 0;
 GLuint g_white = 0;
@@ -2347,11 +2348,14 @@ bool gpu_renderer_run(int max_frames) {
         auto f = gx::gpu_take_frame();
         g_phase = "idle";
         if (!f) break;
+        const auto last_output = g_out_seq;
         execute(*f);
+        if (last_output != g_out_seq) g_presented_vehicle_draw = f->vehicle_draw_us;
         gx::gpu_recycle_frame(std::move(f));
     }
     return g_out_seq != before;
 }
+uint32_t gpu_presented_vehicle_draw() { return g_presented_vehicle_draw; }
 
 bool gpu_renderer_wait(int timeout_ms) { return gx::gpu_wait_frame(timeout_ms); }
 

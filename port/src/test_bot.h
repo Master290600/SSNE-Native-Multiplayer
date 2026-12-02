@@ -13,6 +13,15 @@ class CompanionBot {
     unsigned stalled_ = 0, escape_ = 0;
     bool moving_ = false;
     std::deque<std::array<float,3>> trail_;
+    bool passed_route_point(const std::array<float,3>& now,const std::array<float,3>& point,float width,float height) const {
+        if(std::hypot(now[0]-point[0],now[2]-point[2])<width && std::abs(now[1]-point[1])<height)return true;
+        if(!moving_)return false;
+        const float dx=now[0]-previous_[0],dz=now[2]-previous_[2],length=dx*dx+dz*dz;
+        if(length<.001f || length>25.f)return false;
+        const float t=std::clamp(((point[0]-previous_[0])*dx+(point[2]-previous_[2])*dz)/length,0.f,1.f);
+        return std::hypot(point[0]-previous_[0]-t*dx,point[2]-previous_[2]-t*dz)<width &&
+               std::abs(point[1]-previous_[1]-t*(now[1]-previous_[1]))<height;
+    }
 public:
     struct Checkpoint {uint32_t target=0;std::array<float,3> previous{};unsigned stalled=0,escape=0;bool moving=false;std::deque<std::array<float,3>> trail;};
     Checkpoint checkpoint() const {return {target_,previous_,stalled_,escape_,moving_,trail_};}
@@ -31,9 +40,8 @@ public:
     FollowGoal follow_goal(const std::array<float,3>& follower, const std::array<float,3>& leader, bool grounded,
                            const std::function<bool(const std::array<float,3>&)>& route_clear) {
         auto horizontal = [](const auto& a, const auto& b) { return std::hypot(a[0]-b[0], a[2]-b[2]); };
-        auto reached = [&](const auto& point) {
-            return horizontal(follower,point)<.42f && std::abs(follower[1]-point[1])<.38f;
-        };
+        // One ordinary input interval can cross a breadcrumb between decisions.
+        auto reached = [&](const auto& point) {return passed_route_point(follower,point,.42f,.38f);};
         if(grounded) {
             if(!trail_.empty() && (horizontal(trail_.back(),leader)>24.f || std::abs(trail_.back()[1]-leader[1])>12.f))
                 trail_.clear();
@@ -91,10 +99,7 @@ public:
         // Height matters: a point on a floor above us has not been reached.
         auto reached_point=[&](const auto& point){
             if(std::hypot(point[0]-p[0],point[2]-p[2])<.75f && std::abs(point[1]-p[1])<.6f)return true;
-            const float x=p[0]-previous_[0],z=p[2]-previous_[2],length=x*x+z*z;
-            if(!moving_ || length<.001f || length>25.f)return false;
-            const float t=std::clamp(((point[0]-previous_[0])*x+(point[2]-previous_[2])*z)/length,0.f,1.f);
-            return std::hypot(point[0]-previous_[0]-t*x,point[2]-previous_[2]-t*z)<.5f && std::abs(point[1]-previous_[1]-t*(p[1]-previous_[1]))<.6f;
+            return passed_route_point(p,point,.5f,.6f);
         };
         if(!navigation_waypoint){
         auto reached=trail_.begin();

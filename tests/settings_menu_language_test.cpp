@@ -144,9 +144,8 @@ void format_checks(){
 void help_and_combo_checks(){
     // Match the complete adjacent-literal key used by help(), including its
     // newlines. Partial lookup of one source line must not silently replace it.
-    const char* help="The game times gameplay by real elapsed time, so it plays at the same speed at any frame rate.\n"
-                     "Menus, the pause screen, cutscenes and vehicles always run at 60 (their animations and the jeep's\n"
-                     "physics depend on the original frame rate).\n"
+    const char* help="The selected frame rate applies on foot and in vehicles.\n"
+                     "Menus, the pause screen and cutscenes run at up to 60 fps.\n"
                      "Unlimited is still capped by your monitor when vertical sync is on.";
     const auto& help_row=row(help);
     const char* combo="Hidden\0Frame rate only\0Full (frame rate, key hints)\0";

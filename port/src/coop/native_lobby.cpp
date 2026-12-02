@@ -125,6 +125,22 @@ bool prepare_characters(PPCContext& ctx){
 PPCFunc level_confirm_original=nullptr;
 PPCFunc level_close_original=nullptr,level_start_original=nullptr,difficulty_start_original=nullptr;
 uint32_t invoke(PPCContext& base,uint32_t address,uint32_t a=0,uint32_t b=0,uint32_t c=0){auto call=base;call.r[1]-=0x100;call.msr&=~0x8000u;mem_write32(call.r[1],base.r[1]);call.r[3]=a;call.r[4]=b;call.r[5]=c;ssne_call(call,address);return call.r[3];}
+
+// The original actor only retains its initial skin. In a network game a
+// player or bot may take an already constructed slot with a different skin.
+// Let the first actor own the game's shared skin collection for this level:
+// the normal loader can service disc I/O here, and the actor destructor
+// releases the collection together with the other level resources.
+PPCFunc skin_group_original=nullptr;
+void load_player_skin_group(PPCContext& ctx){
+    const auto actor=ctx.r[31];
+    if((server || client) && ctx.lr==0x800B137Cu &&
+       lobby_map_native::readable(actor,0x190) && ctx.r[4]==actor+0x158 &&
+       mem_read32(actor+0x17C)==0){
+        ctx.r[5]=0x80221C88u; // native "skin_all", in the multiplayer directory
+    }
+    ssne_call_original(ctx,0x801195C8u,skin_group_original);
+}
 uint32_t item(PPCContext& ctx,uint32_t gui,uint32_t id){return invoke(ctx,0x800F6030,gui,id);}
 void hide(PPCContext& ctx,uint32_t gui,uint32_t id){
     auto node=item(ctx,gui,id);if(!node)return;
@@ -744,7 +760,8 @@ void install_native_lobby(AuthoritativeServer* host,AuthoritativeClient* peer){
     if(installed)return;installed=true;
     ssne::log_message("[coop-native-lobby] hooks installed");
     if(mem_read32(0x80000000)!=0x47334250u)throw std::runtime_error("Native lobby requires verified PAL revision");
-    constexpr std::array<std::pair<uint32_t,uint64_t>,16> fingerprints{{
+    constexpr std::array<std::pair<uint32_t,uint64_t>,17> fingerprints{{
+        {0x801195C8u,0xe08c90c9e7217b60ull},
         {0x800FFFF8,0xcd3cd596b4c17856ull},{0x800FDF00,0x973a72db28f0d5beull},
         {0x80101200,0xbf817146b1678916ull},{0x800FCC5C,0x3d97f9088129e808ull},
         {0x800F31C8,0xe06797b4ec35e4b9ull},{0x800F2F54,0x990a68e73266a73dull},{0x800F2E50,0x1c26651fd0f6801bull},{0x800FEBD0,0xbaf1d15ee621e1f7ull},{0x800FF5C0,0x02fa05e9f78f3484ull},
@@ -758,7 +775,7 @@ void install_native_lobby(AuthoritativeServer* host,AuthoritativeClient* peer){
     const auto previous_material=*ssne_hook_slot(0x8012680c);ready_material_original=previous_material?previous_material:material->func;ssne_install_hook(0x8012680c,ready_material);
     difficulty_start_original=ssne_find_func(0x80101200)->func;ssne_install_hook(0x80101200,difficulty_start);
     struct Hook{uint32_t address;PPCFunc function;PPCFunc* original;};
-    for(auto h:{Hook{0x800FE9AC,level_confirm,&level_confirm_original},Hook{0x800FFFF8,level_start,&level_start_original},Hook{0x800FDF00,level_close,&level_close_original},Hook{0x800F31C8,sprite_update,&sprite_update_original},Hook{0x800F2F54,sprite_destroy,&sprite_destroy_original},Hook{0x800F2E50,sprite,&sprite_original},Hook{0x800FEBD0,make,&make_original},Hook{0x800FF5C0,open,&open_original},Hook{0x800FEE3C,destroy,&destroy_original},Hook{0x800FF808,close,&close_original},Hook{0x800FF3A0,profiles,&profiles_original},Hook{0x800FF454,layout,&layout_original},Hook{0x800FF8E4,update,&update_original}}){
+    for(auto h:{Hook{0x801195C8u,load_player_skin_group,&skin_group_original},Hook{0x800FE9AC,level_confirm,&level_confirm_original},Hook{0x800FFFF8,level_start,&level_start_original},Hook{0x800FDF00,level_close,&level_close_original},Hook{0x800F31C8,sprite_update,&sprite_update_original},Hook{0x800F2F54,sprite_destroy,&sprite_destroy_original},Hook{0x800F2E50,sprite,&sprite_original},Hook{0x800FEBD0,make,&make_original},Hook{0x800FF5C0,open,&open_original},Hook{0x800FEE3C,destroy,&destroy_original},Hook{0x800FF808,close,&close_original},Hook{0x800FF3A0,profiles,&profiles_original},Hook{0x800FF454,layout,&layout_original},Hook{0x800FF8E4,update,&update_original}}){
         const auto f=ssne_find_func(h.address);if(!f)throw std::runtime_error("Original lobby handler unavailable");if(h.original){const auto previous=*ssne_hook_slot(h.address);*h.original=previous?previous:f->func;}ssne_install_hook(h.address,h.function);
     }
 }

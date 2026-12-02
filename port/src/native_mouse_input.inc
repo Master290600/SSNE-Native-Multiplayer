@@ -215,6 +215,9 @@ void native_mouse_test_command(){
         }
         g_pointer_accepted_sequence=sequence;return;
     }
+    else if(action=="screenshot" && getenv("SSNE_TEST_CROSSHAIR")){
+        g_test_ui_shot=true;g_pointer_accepted_sequence=sequence;return;
+    }
     else if(action=="settings"&&getenv("SSNE_TEST_CROSSHAIR")) {
         std::string value;if(!(file>>value)||(value!="on"&&value!="off"))return;
         g_crosshair_test_settings_request=value=="on"?1:0;g_pointer_accepted_sequence=sequence;return;

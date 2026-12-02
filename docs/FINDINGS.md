@@ -137,10 +137,18 @@ Rendering facts learned from the game:
   enter (800B54D8, r3 = player, r4 = vehicle) calls the vehicle's Enter through its vtable and on success stores the
   vehicle at player+0x6C4 (0 on foot), so the field covers every vehicle. The player's per-frame update 800BEEC8 (r3 = player) runs on foot and while driving, not in the pause
   menu; the look update 800BFCA4 (mouse aim) does not run while driving.
-* Fix: a hook on 800BEEC8 reads player+0x6C4 each frame; while the player is in a vehicle, frame limits above 60
-  and unlimited use the game's own 60 fps pacing (on foot is unchanged). Works after loading a state taken in the
-  jeep. `player_control_active()` now also counts driving, so Space presses L in the jeep instead of A (which is
-  "Exit" there), and button prompts use the gameplay map. Same address on PAL (unchanged below 800E270C).
+* The vehicle update at 801709A0 (PAL 80170948) rounds elapsed time to a number of wheel physics steps.
+  The runtime divides the frame interval into equal steps of at most 1/60 s and preserves the elapsed time used
+  to compute velocity. At high FPS the driving clock uses the most recent elapsed frame duration from the
+  native timer ring. This keeps movement in step with the displayed frames when their durations vary.
+  The wheeled chase camera averages its target with past camera poses. At higher render rates the runtime
+  samples that history at 1/60-second intervals so that acceleration and turns retain the original camera lag.
+  The game renders before advancing the world. At higher FPS the host and offline renderer interpolate the
+  vehicle model and its camera together from completed poses, using the draw time of each frame.
+  When a local driver uses the GPU renderer without VSync, each frame carries its draw timestamp to the
+  display queue. Early frames can wait up to 4.5 ms at presentation to even out changes in rendering time.
+  The player update reports the occupied seat so driving uses the selected FPS limit and gameplay bindings,
+  including E to exit.
 
 ## Weapons (number keys)
 * Player object (pointer at 802D8948, also r3 of the player update 800BEEC8): +0x5DC weapon in hand, +0x5F8 weapon
@@ -191,8 +199,7 @@ Rendering facts learned from the game:
 * Frame limit: the Flip wait is skipped when the limit is not 60, and frames are paced on the host clock at each
   display copy. Headless test (`--norender 97 --fps N`, walking forward 4 s): 60, 141 and ~1350 fps all end at the
   same spot, so movement scales with real time.
-* Exception: while the player is in a vehicle the game runs at 60 fps whatever the limit (see "Jeep stopped
-  driving above 60 fps").
+* Driving uses the gameplay limit. See "Jeep stopped driving above 60 fps" for the physics timing.
 * Debug: `SSNE_TRACE_CALLS=addr,...` counts calls per second and prints guest backtraces (pass-through hooks).
 
 ## Indirect texturing

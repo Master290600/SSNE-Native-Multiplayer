@@ -687,6 +687,9 @@ struct GpuDrawFmt {
     // indexed attributes, for prefetching a few vertices ahead: offset in the vertex, index bytes, array
     int npf = 0;
     uint8_t pf_off[12], pf_size[12], pf_array[12];
+    enum class WorldInput { Generic, Direct, Indexed8Color, Indexed16Color };
+    WorldInput world = WorldInput::Generic;
+    uint32_t color_offset = 0, uv_offset = 0;
 };
 GpuDrawFmt g_fmts[8];
 
@@ -736,7 +739,83 @@ void build_fmt(int vat, GpuDrawFmt& F) {
     for (uint32_t c = 0; c < S.lchans; c++)
         for (int part = 0; part < 2; part++) vc.lp[c][part] = pack_light_part(S.lparts[c][part]);
     vc.attrs = attrs;
+    F.world = GpuDrawFmt::WorldInput::Generic;
+    if (attrs == (VA_VCOL0 | VA_TC) && !(S.lo & 1) &&
+        S.pos_d.fmt == 4 && S.pos_d.n == 3 && S.col_d[0].fmt == 5 &&
+        S.tex_d[0].fmt == 4 && S.tex_d[0].n == 2) {
+        auto bytes = [](const AttrDesc& a) -> uint32_t {
+            return a.type == 1 ? a.direct : uint32_t(index_size(a.type));
+        };
+        F.color_offset = bytes(S.pos_d) + bytes(S.nrm_d) + S.nrm_skip;
+        F.uv_offset = F.color_offset + bytes(S.col_d[0]);
+        if (S.pos_d.type == 1 && S.col_d[0].type == 1 && S.tex_d[0].type == 1) {
+            F.world = GpuDrawFmt::WorldInput::Direct;
+        } else if (S.pos_d.type == 3 && S.col_d[0].type >= 2 && S.tex_d[0].type == 3) {
+            // Every possible input index must resolve to fast RAM under the generic reader's rule.
+            auto in_ram = [](const AttrDesc& a) {
+                const uint32_t base = g.cp[0xA0 + a.array] & 0x03FFFFFF;
+                const uint32_t step = g.cp[0xB0 + a.array] & 0xFF;
+                return base + (a.type == 2 ? 255u : 65535u) * step < ssne::kRamSize - 64;
+            };
+            if (in_ram(S.pos_d) && in_ram(S.col_d[0]) && in_ram(S.tex_d[0]))
+                F.world = S.col_d[0].type == 2 ? GpuDrawFmt::WorldInput::Indexed8Color : GpuDrawFmt::WorldInput::Indexed16Color;
+        }
+    }
     F.ok = true;
+}
+
+// Common unlit world meshes carry only clip position, RGBA8 and one UV pair.
+// Specialize the stream layout once per draw. The general reader covers all other layouts.
+template<GpuDrawFmt::WorldInput input, bool ortho>
+bool write_world_vertices(const GpuDrawFmt& fmt, const uint8_t* p, uint32_t count, uint8_t* out,
+                          double zlo, double zhi, double vp2, double vp5) {
+    const auto& s = fmt.S;
+    float matrix[3][4];
+    memcpy(matrix, &g.xf_mem[(s.mia & 63) * 4], sizeof(matrix));
+    const uint8_t* positions = nullptr;
+    const uint8_t* colors = nullptr;
+    const uint8_t* uvs = nullptr;
+    uint32_t pos_step = 0, color_step = 0, uv_step = 0;
+    if constexpr (input != GpuDrawFmt::WorldInput::Direct) {
+        auto base = [](int array) { return ssne::g_ram + (g.cp[0xA0 + array] & 0x03FFFFFF); };
+        positions = base(0); colors = base(2); uvs = base(4);
+        pos_step = g.cp[0xB0] & 255; color_step = g.cp[0xB2] & 255; uv_step = g.cp[0xB4] & 255;
+    }
+    auto index16 = [](const uint8_t* data) { uint16_t val; memcpy(&val, data, sizeof(val)); return SSNE_BSWAP16(val); };
+    auto word = [](const uint8_t* data) { uint32_t val; memcpy(&val, data, sizeof(val)); return SSNE_BSWAP32(val); };
+    bool snap = false;
+    for (uint32_t k = 0; k < count; ++k, p += s.vsize, out += 32) {
+        const uint8_t* pos = p;
+        const uint8_t* color = p + fmt.color_offset;
+        const uint8_t* uv = p + fmt.uv_offset;
+        if constexpr (input != GpuDrawFmt::WorldInput::Direct) {
+            pos = positions + pos_step * index16(pos);
+            color = colors + color_step * (input == GpuDrawFmt::WorldInput::Indexed8Color ? *color : index16(color));
+            uv = uvs + uv_step * index16(uv);
+        }
+        const float x = std::bit_cast<float>(word(pos)), y = std::bit_cast<float>(word(pos+4)), z = std::bit_cast<float>(word(pos+8));
+        float view[3];
+        for (unsigned r = 0; r < 3; ++r)
+            view[r] = matrix[r][0]*x + matrix[r][1]*y + matrix[r][2]*z + matrix[r][3];
+        float clip[4];
+        if constexpr (ortho) {
+            clip[0] = s.p0 * view[0] + s.p1; clip[1] = s.p2 * view[1] + s.p3; clip[3] = 1;
+        } else {
+            clip[0] = s.p0 * view[0] + s.p1 * view[2]; clip[1] = s.p2 * view[1] + s.p3 * view[2]; clip[3] = -view[2];
+        }
+        clip[2] = s.p4 * view[2] + s.p5;
+        memcpy(out,clip,sizeof(clip)); memcpy(out+16,color,4); memset(out+20,0,4);
+        const uint32_t st[2] = {word(uv),word(uv+4)};
+        memcpy(out+24,st,sizeof(st));
+        if (!snap) {
+            if (!(clip[3] > 1e-5f)) snap = true;
+            else {
+                const double d = (double(clip[2]) / double(clip[3]) * vp2 + vp5) / 16777216.0;
+                snap = !(d > zlo && d < zhi);
+            }
+        }
+    }
+    return snap;
 }
 
 } // namespace
@@ -793,6 +872,20 @@ bool gpu_draw(uint8_t prim, int vat, const uint8_t* data, uint32_t count) {
     double zlo = std::max(std::min(zn, zf) + 1e-5, 1e-5), zhi = std::min(std::max(zn, zf) - 1e-5, 1.0 - 1e-5);
     double vp2 = double(xfr_f(0x1C)), vp5 = double(xfr_f(0x1F));
     bool zsnap = false;
+    if (F.world != GpuDrawFmt::WorldInput::Generic) {
+        auto write = [&]<GpuDrawFmt::WorldInput input>() {
+            return S.ortho ? write_world_vertices<input,true>(F,data,count,out,zlo,zhi,vp2,vp5)
+                           : write_world_vertices<input,false>(F,data,count,out,zlo,zhi,vp2,vp5);
+        };
+        switch (F.world) {
+        case GpuDrawFmt::WorldInput::Direct: zsnap=write.template operator()<GpuDrawFmt::WorldInput::Direct>(); break;
+        case GpuDrawFmt::WorldInput::Indexed8Color: zsnap=write.template operator()<GpuDrawFmt::WorldInput::Indexed8Color>(); break;
+        case GpuDrawFmt::WorldInput::Indexed16Color: zsnap=write.template operator()<GpuDrawFmt::WorldInput::Indexed16Color>(); break;
+        default: break;
+        }
+        gpu_record_vertices(prim, count, g_vc_last, g_xf_last, g_vx_version, zsnap);
+        return true;
+    }
     constexpr uint32_t kAhead = 6;  // indexed attributes are scattered in RAM: fetch them a few vertices early
     auto prefetch = [&](uint32_t v) {
         const uint8_t* p = data + size_t(v) * S.vsize;

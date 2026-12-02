@@ -297,9 +297,8 @@ bool tab_graphics(Settings& s, const MenuInfo& info) {
     for (int i = 0; i < 6; i++) if (kFps[i] == s.fps_limit) cur = i;
     ImGui::SetNextItemWidth(260);
     if (menu_ui::Combo("Frame rate limit  (F10)", &cur, kFpsNames, 6)) { s.fps_limit = kFps[cur]; ch = true; }
-    help("The game times gameplay by real elapsed time, so it plays at the same speed at any frame rate.\n"
-         "Menus, the pause screen, cutscenes and vehicles always run at 60 (their animations and the jeep's\n"
-         "physics depend on the original frame rate).\n"
+    help("The selected frame rate applies on foot and in vehicles.\n"
+         "Menus, the pause screen and cutscenes run at up to 60 fps.\n"
          "Unlimited is still capped by your monitor when vertical sync is on.");
     ImGui::BeginDisabled(info.network);
     ch |= menu_ui::Checkbox("Sync game to display", &s.sync_display);

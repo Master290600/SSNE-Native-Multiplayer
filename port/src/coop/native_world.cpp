@@ -357,17 +357,40 @@ std::vector<NativeWorld::PlayerBinding> NativeWorld::player_bindings() const {
     }return out;
 }
 uint64_t NativeWorld::current_epoch() const {std::lock_guard lock(impl_->mutex);return impl_->epoch;}
-NativeWorldSample NativeWorld::capture(uint64_t tick) const {return capture(tick,false);}
-NativeWorldSample NativeWorld::capture_bindings() const {return capture(0,true);}
-NativeWorldSample NativeWorld::capture_before_pose_preparation(uint64_t tick) const {return capture(tick,false,true);}
-NativeWorldSample NativeWorld::capture_for_publication(uint64_t tick,bool defer_actor_poses) const {return capture(tick,false,defer_actor_poses,true);}
-NativeWorldSample NativeWorld::capture(uint64_t tick,bool bindings_only,bool defer_actor_poses,bool connected_players_only) const {
+namespace {
+std::vector<int64_t> player_weapon_counts(uint32_t actor,unsigned field){
+    std::vector<int64_t> counts(12);
+    for(unsigned i=0;i<counts.size();++i)counts[i]=mem_read32(actor+0x4BC+i*24+field);
+    return counts;
+}
+std::vector<int64_t> player_ammo_counts(uint32_t first){
+    std::vector<int64_t> counts(18);
+    for(unsigned i=0;i<counts.size();++i)counts[i]=mem_read16(first+i*2);
+    return counts;
+}
+std::vector<int64_t> pickup_owners(uint32_t pickup){
+    std::vector<int64_t> owners(ssne::native_party_capacity());
+    for(unsigned i=0;i<owners.size();++i)owners[i]=ssne::native_party_pickup_value(pickup,i);
+    return owners;
+}
+}
+NativeWorldSample NativeWorld::capture(uint64_t tick) const {return capture(tick,CaptureScope::World);}
+NativeWorldSample NativeWorld::capture_for_bots(uint64_t tick) const {return capture(tick,CaptureScope::Bots,false,true);}
+NativeWorldSample NativeWorld::capture_bindings() const {return capture(0,CaptureScope::Bindings);}
+NativeWorldSample NativeWorld::capture_before_pose_preparation(uint64_t tick) const {return capture(tick,CaptureScope::World,true);}
+NativeWorldSample NativeWorld::capture_for_publication(uint64_t tick,bool defer_actor_poses) const {return capture(tick,CaptureScope::World,defer_actor_poses,true);}
+NativeWorldSample NativeWorld::capture(uint64_t tick,CaptureScope scope,bool defer_actor_poses,bool connected_players_only) const {
+    const bool bindings_only=scope==CaptureScope::Bindings;
     auto& state=*impl_;std::lock_guard lock(state.mutex);NativeWorldSample sample;
     sample.epoch=state.epoch;sample.tick=tick;sample.created=state.created;sample.registered=state.registered;sample.removed=state.removed;
     sample.mode=mem_read32(ssne::game_address(0x802DB1BC));sample.scene=mem_read32(ssne::game_address(0x802DB0E0));
-    const auto presentation_rules=bindings_only?NativeConfigurationSample{}:read_native_configuration(native_global_configuration(),"PuzzleConfig.HideWeapons");
+    const auto presentation_rules=scope==CaptureScope::World?read_native_configuration(native_global_configuration(),"PuzzleConfig.HideWeapons"):NativeConfigurationSample{};
     for(const auto& [address,record]:state.records) {
         if(!record.registered || !readable(address,0x4C) || mem_read32(address+0x48)!=record.vtable)continue;
+        if(scope==CaptureScope::Bots && !record.actor && !record.pickup && record.vtable!=player_vtable() && !pickup_vtable(record.vtable)){
+            if(sample.mode==3 && record.vtable==0x80206C80u)sample.unmapped.push_back({address,record.vtable});
+            continue;
+        }
         const bool trigger=mem_read32(0x80000000u)==0x47334250u && record.vtable==0x80209758u;
         const bool button=mem_read32(0x80000000u)==0x47334250u && record.vtable==0x80208B60u;
         const bool particles=mem_read32(0x80000000u)==0x47334250u && record.vtable==native_particles_vtable;
@@ -393,6 +416,35 @@ NativeWorldSample NativeWorld::capture(uint64_t tick,bool bindings_only,bool def
         entity.definition=particles?native_particles_definition:piece?5:destructible?(model_destructible?2:1):detached_rotor?4:corpse?3:player?2:pickup?mem_read32(address+0x180):projectile?projectile_type->definition:brush || script?1:marker?(record.vtable==0x802054A0u?1:2):record.definition;
         if((corpse || detached_rotor || piece) && !record.factory_spawn){auto& stored=state.records.at(address);stored.spawn=*xyz;stored.factory_spawn=true;}
         entity.properties["position"]=*xyz;
+        if(scope==CaptureScope::Bots){
+            if(entity.kind==EntityKind::Player){
+                const auto slot=mem_read32(address+0x17C);
+                if(slot>=ssne::native_party_capacity() || mem_read32(ssne::native_party_registry()+slot*4)!=address)continue;
+                const auto inventory=mem_read32(address+0x5E8);
+                const float health=u2f(mem_read32(address+0xCC)),armor=u2f(mem_read32(address+0x390));
+                const float yaw=u2f(mem_read32(address+0x290)),pitch=u2f(mem_read32(address+0x294));
+                if(!readable(inventory,0xDC) || !std::isfinite(health) || !std::isfinite(armor) || !std::isfinite(yaw) || !std::isfinite(pitch))continue;
+                entity.owner=state.owners[slot];entity.properties["player_slot"]=int64_t(slot);
+                entity.properties["health"]=health;entity.properties["armor"]=armor;
+                entity.properties["yaw"]=yaw;entity.properties["pitch"]=pitch;
+                entity.properties["camera_frozen"]=int64_t(mem_read32(address+0x370));
+                entity.properties["weapon_owned_counts"]=player_weapon_counts(address,16);
+                entity.properties["ammo"]=player_ammo_counts(inventory);
+                entity.properties["ammo_maximum"]=player_ammo_counts(inventory+0xB4);
+            }else if(entity.kind==EntityKind::Pickup){
+                const auto binding=native_render_binding(address,entity.kind);
+                if(!binding)continue;
+                entity.properties["render_visible"]=int64_t(binding->model?mem_read8(binding->model+0x2D):0);
+                entity.properties["pickup_ownership"]=pickup_owners(address);
+            }else if(entity.kind==EntityKind::Enemy){
+                const float health=u2f(mem_read32(address+0xCC));
+                if(!std::isfinite(health))continue;
+                entity.properties["health"]=health;
+                if(!capture_native_boss_parts(address,entity,sample.error))return sample;
+            }else continue;
+            sample.entities.emplace(entity.id,std::move(entity));
+            continue;
+        }
         if(brush)entity.properties["brush_index"]=int64_t(mem_read32(address+0x50));
         if(record.spawn)entity.properties["spawn_position"]=*record.spawn;
         if(bindings_only){
@@ -661,15 +713,14 @@ NativeWorldSample NativeWorld::capture(uint64_t tick,bool bindings_only,bool def
             else if(std::isfinite(timer) && std::abs(timer)<10000.f)entity.properties["combo_timer"]=timer;
             // 800C6170 reads availability at +10 within each 24-byte slot;
             // +0C is the active model count, not pickup ownership.
-            std::vector<int64_t> owned,active;
-            for(unsigned i=0;i<12;++i){owned.push_back(mem_read32(address+0x4BC+24*i+16));active.push_back(mem_read32(address+0x4BC+24*i+12));}
+            const auto owned=player_weapon_counts(address,16);
             std::vector<int64_t> available;
             // Native availability getter 800C6170 includes the host's all-weapons rule.
             const bool all_weapons=mem_read32(ssne::game_address(0x802DA280u))!=0;
             for(auto ownership:owned)available.push_back(ownership>0 || all_weapons);
             entity.properties["weapon_available"]=available;
             entity.properties["weapon_owned_counts"]=owned;
-            entity.properties["weapon_active_counts"]=active;
+            entity.properties["weapon_active_counts"]=player_weapon_counts(address,12);
             if(auto hidden=presentation_rules.values.find("PuzzleConfig.HideWeapons");hidden!=presentation_rules.values.end())entity.properties["weapons_hidden"]=hidden->second;
             const auto selected=mem_read32(address+0x5DC);
             entity.properties["selected_weapon"]=int64_t(selected);
@@ -780,11 +831,11 @@ NativeWorldSample NativeWorld::capture(uint64_t tick,bool bindings_only,bool def
             }
             auto inventory=mem_read32(address+0x5E8);
             if(readable(inventory,0xDC)) {
-                std::vector<int64_t> ammo,secondary,maximum;
                 // Native refill 800B6698/8009F41C copies these eighteen u16
                 // slots from +B4 to the two arrays at +0 and +24.
-                for(unsigned i=0;i<18;++i){ammo.push_back(mem_read16(inventory+2*i));secondary.push_back(mem_read16(inventory+0x24+2*i));maximum.push_back(mem_read16(inventory+0xB4+2*i));}
-                entity.properties["ammo"]=ammo;entity.properties["ammo_secondary"]=secondary;entity.properties["ammo_maximum"]=maximum;
+                entity.properties["ammo"]=player_ammo_counts(inventory);
+                entity.properties["ammo_secondary"]=player_ammo_counts(inventory+0x24);
+                entity.properties["ammo_maximum"]=player_ammo_counts(inventory+0xB4);
             }
         }
         if(pickup) {
@@ -803,8 +854,7 @@ NativeWorldSample NativeWorld::capture(uint64_t tick,bool bindings_only,bool def
             if(glow_binding->model)for(unsigned i=0;i<12;++i){const auto v=u2f(mem_read32(glow_binding->matrix+i*4));if(!std::isfinite(v) || std::abs(v)>1000000.f){sample.error="Invalid native pickup glow pose";return sample;}glow_pose.push_back(v);}
             entity.properties["pickup_glow_pose"]=std::move(glow_pose);
             if(getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_COOP_TRACE_LIFETIMES") && entity.definition>60){static std::set<EntityId> traced;if(traced.insert(entity.id).second)ssne::log_message("[coop-special-pickup] id="+std::to_string(entity.id)+" definition="+std::to_string(entity.definition)+" object="+std::to_string(address)+" table="+std::to_string(record.vtable));}
-            std::vector<int64_t> ownership;
-            for(unsigned slot=0;slot<ssne::native_party_capacity();++slot)ownership.push_back(ssne::native_party_pickup_value(address,slot));entity.properties["pickup_ownership"]=ownership;
+            entity.properties["pickup_ownership"]=pickup_owners(address);
         }
         sample.entities.emplace(entity.id,std::move(entity));
     }

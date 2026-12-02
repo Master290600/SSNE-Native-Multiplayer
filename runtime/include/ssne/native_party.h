@@ -41,6 +41,7 @@ void native_party_set_occupancy(uint8_t mask,uint8_t connected_mask=255);
 void native_party_refresh_occupancy(PPCContext&);
 bool native_party_actor_occupied(uint32_t actor);
 void native_party_install_occupancy_hooks();
+void native_install_vehicle_camera(uint32_t vehicle_update);
 uint32_t native_party_memory_size();
 void native_party_extended_memory(bool enabled);
 bool native_party_extended();

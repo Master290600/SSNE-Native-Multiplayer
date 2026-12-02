@@ -214,12 +214,13 @@ struct GameAddresses {
     uint32_t pad_process;    // the game's controller processing (rescales the sticks in place)
     uint32_t flip;           // CcEngine::Flip (save states are taken at its start)
     uint32_t player_update;  // the player's per-frame update (r3 = player), on foot and in vehicles
+    uint32_t vehicle_update,vehicle_step; // wheeled physics update and its integration step
 };
 const GameAddresses kVersions[] = {
     {"G3BE9G", 0x800BFCA4, 0x8011855C, 0x801BF964, 0x80181590, 0x801BA874, 0x801BA5EC, 0x8014CDF0,
-     {0x8014C690, 0x8014C6B8, 0x8014C6D8, 0x8014C6FC}, 0x801C0BAC, 0x8014F83C, 0x801183F0, 0x800BEEC8},  // USA Rev 1 (FINAL.107)
+     {0x8014C690, 0x8014C6B8, 0x8014C6D8, 0x8014C6FC}, 0x801C0BAC, 0x8014F83C, 0x801183F0, 0x800BEEC8, 0x801709A0, 0x802235BC},  // USA Rev 1 (FINAL.107)
     {"G3BP9G", 0x800BFCA4, 0x80118514, 0x801BF904, 0x80181530, 0x801BA814, 0x801BA58C, 0x8014CDA8,
-     {0x8014C648, 0x8014C670, 0x8014C690, 0x8014C6B4}, 0x801C0B4C, 0x8014F7F4, 0x801183A8, 0x800BEEC8},  // Europe (FINAL.113)
+     {0x8014C648, 0x8014C670, 0x8014C690, 0x8014C6B4}, 0x801C0B4C, 0x8014F7F4, 0x801183A8, 0x800BEEC8, 0x80170948, 0x8022353C},  // Europe (FINAL.113)
 };
 const GameAddresses* g_ver = &kVersions[0];
 void select_version() {
@@ -527,9 +528,7 @@ void install_call_tracer() {
 } // namespace
 
 // ---- vehicles. The player's per-frame update (800BEEC8, r3 = player) runs on foot and while driving; the
-// player's vehicle (CcBaseVehicle::Enter / Exit) is at +0x6C4, 0 on foot. The jeep's physics only work at the
-// original time step: above ~120 fps it jolts, and once stopped it no longer drives or steers (it still does at
-// 60 fps from the same state). So frames are paced at 60 fps while the player is in a vehicle.
+// player's vehicle (CcBaseVehicle::Enter / Exit) is at +0x6C4, 0 on foot.
 namespace {
 const uint32_t kPlayerUpdateSig[6] = {0x9421FF18u, 0x7C0802A6u, 0xDB6100C0u, 0xDB8100C8u, 0xDBA100D0u, 0xDBC100D8u};
 PPCFunc g_orig_player_update = nullptr;
@@ -744,24 +743,21 @@ void install_vehicle_detector() {
     else fprintf(stdout, "[ssne] weapon keys: weapon functions not found (different game build?)\n");
 }
 
-bool in_vehicle() { return g_vehicle_input.any(now_ms()); }
 } // namespace
 
 // ---- frame rate limit. The game measures real frame time (median of the last 5 frames, 8015544C) and
 // CcEngine::Flip waits for the next VI retrace when no retrace happened since the previous flip, capping it at
 // 59.94 fps. With a different limit that wait is skipped and frames are paced on the host clock instead
-// (frame_limiter_wait, called at each display copy). Limits above 60 (and unlimited) only apply while playing on
-// foot (the look update runs every gameplay frame): everywhere else the game uses its own 60 fps pacing. The front
-// end, the pause screen and cutscenes animate per frame (menu lines scrolled, the player model spun and the title's
-// bomb pulsed twice as fast at 120 fps), and vehicles need the original time step (see in_vehicle; the look update
-// doesn't run while driving).
+// (frame_limiter_wait, called at each display copy). Gameplay uses the requested limit. The front end, pause
+// screen and cinematics contain animations authored in frames and keep their original pacing.
 namespace {
 std::atomic<int> g_frame_limit{60};
 int effective_frame_limit() {
     int lim = g_frame_limit.load();
     if (lim > 0 && lim <= 60) return lim;
-    if (!mouse_aim_available()) return in_vehicle() ? 60 : lim;  // look update not found: only vehicles are known
-    return mouse_aim_active() ? lim : 60;
+    const bool driving=g_netplay_active ? player_in_vehicle() :
+        (!g_vehicle_presentation_blocked && g_vehicle_input.any(now_ms()));
+    return driving || !mouse_aim_available() || mouse_aim_active() ? lim : 60;
 }
 PPCFunc g_orig_vi_wait = nullptr;
 // CcEngine::Flip's call to VIWaitForRetrace returns here (USA 80118560)
@@ -924,7 +920,24 @@ std::function<void(PPCContext&)> g_game_render_begin,g_game_render_end;
 uint64_t g_game_tick_number=0;
 PPCFunc g_original_tick=nullptr;
 void observe_game_tick(PPCContext& ctx) { if(g_game_tick_observer)g_game_tick_observer(ctx,++g_game_tick_number); }
-void hle_game_tick(PPCContext& ctx){observe_game_tick(ctx);ssne_call_original(ctx,game_address(0x8015544Cu),g_original_tick);}
+uint32_t g_vehicle_frame_samples = 0;
+int16_t g_vehicle_frame_cursor_offset = 0;
+void advance_game_clock(PPCContext& ctx, PPCFunc original) {
+    ssne_call_original(ctx, game_address(0x8015544Cu), original);
+    const int limit = g_frame_limit.load(std::memory_order_relaxed);
+    if (!g_vehicle_frame_samples || (limit > 0 && limit <= 60) ||
+        g_vehicle_presentation_blocked || !g_vehicle_input.any(now_ms())) return;
+
+    // The native clock has just written the elapsed duration and advanced its
+    // ring cursor. Move the car by this frame's duration: averaging adjacent
+    // frames makes it lurch when short and long presentation intervals alternate.
+    const uint32_t next = mem_read32(ctx.r[13] + g_vehicle_frame_cursor_offset);
+    if (next >= 5) return;
+    const uint32_t last = next == 0 ? 4 : next - 1;
+    const float dt = u2f(mem_read32(g_vehicle_frame_samples + 4 * last));
+    if (dt > 0 && dt <= .1f) ctx.ps0[1] = ctx.ps1[1] = dt;
+}
+void hle_game_tick(PPCContext& ctx){observe_game_tick(ctx);advance_game_clock(ctx,g_original_tick);}
 uint64_t g_netplay_tick = 0;
 std::atomic<bool> g_netplay_world_ready{false};
 std::array<std::string, 32> g_netplay_history;
@@ -1194,7 +1207,7 @@ struct CoopHookTimer {
         if(++sample.count>=120){log_message("[coop-hook-profile] stage="+std::string(name)+" average_ms="+std::to_string(sample.ms/sample.count));sample={};}
     }
 };
-PPCFunc g_original_vehicle_physics=nullptr,g_original_vehicle_steering=nullptr;
+PPCFunc g_original_vehicle_steering=nullptr;
 void hle_authoritative_vehicle_steering(PPCContext& ctx) {
     const auto car=ctx.r[3];
     if(car>=0x80000000u && car<=guest_ram_end()-0x458 && mem_read32(car+0x48)==0x80225568u) {
@@ -1216,22 +1229,6 @@ void hle_authoritative_vehicle_steering(PPCContext& ctx) {
         }
     }
     ssne_call_original(ctx,0x80174D48u,g_original_vehicle_steering);
-}
-void hle_authoritative_vehicle_physics(PPCContext& ctx) {
-    const auto object=ctx.r[3],clock=ctx.r[13]-0x7A08u;
-    if(object<0x80000000u || object>guest_ram_end()-0x458 || mem_read32(object+0x48)!=0x80225568u){ssne_call_original(ctx,0x80170948,g_original_vehicle_physics);return;}
-    const float dt=u2f(mem_read32(clock));
-    // The original rounds dt/(1/60) independently on every rendered frame.
-    // Split THIS elapsed interval into equal steps no larger than 1/60 instead.
-    // Keep all native suspension, steering, collision and integration routines;
-    // the constant is used only inside80170948 on this same guest thread.
-    // A scoped replacement also covers its nested physics calls and is restored
-    // before another object, render, checkpoint or ordinary clock can run.
-    if(!(dt>0))return; // original speed calculation divides by dt.
-    if(!std::isfinite(dt) || dt>.25f)fatal("Invalid authoritative vehicle timestep");
-    const auto steps=std::max(1u,unsigned(std::ceil(double(dt)*60.-1e-6)));
-    struct StepScope {uint32_t saved=mem_read32(0x8022353Cu);explicit StepScope(float step){mem_write32(0x8022353Cu,f2u(step));}~StepScope(){mem_write32(0x8022353Cu,saved);}} step(dt/steps);
-    ssne_call_original(ctx,0x80170948,g_original_vehicle_physics);
 }
 void hle_authoritative_time_step(PPCContext& ctx) {
     CoopHookTimer timer("time_step");
@@ -1305,7 +1302,7 @@ void hle_authoritative_time_step(PPCContext& ctx) {
     // The server owns gameplay; independent clients no longer require a
     // lockstep dt. Use the original bounded/smoothed wall-clock delta so slow
     // rendering cannot slow the entire world's clock.
-    ssne_call_original(ctx,game_address(0x8015544Cu),g_original_tick);
+    advance_game_clock(ctx,g_original_tick);
     // NETRICSA freezes the host's scene renderer. Its ordinary scene-prepare
     // then skips 8013FCD4, leaving newly created vehicle colliders at the
     // world origin and moving ones at their last displayed positions.
@@ -1834,6 +1831,30 @@ void hle_authoritative_viewport(PPCContext& ctx) {
     }
     ssne_call_original(ctx,0x801179BC,g_authoritative_viewport_original);
 }
+#include "native_vehicle_presentation.inc"
+
+struct DrivingPresentationScope {
+    bool changed;
+    DrivingPresentationScope(PPCContext& ctx, bool gameplay, bool drained) {
+        const int limit = frame_limit();
+        const bool enabled = gameplay && (limit == 0 || limit > 60) &&
+            !g_vehicle_presentation_blocked && g_vehicle_input.any(now_ms()) && ctx.r[4] != 0;
+        if (enabled && !drained) gx_sync();
+        changed = vehicle_presentation_begin(ctx, enabled);
+    }
+    ~DrivingPresentationScope() {
+        if (changed) {
+            gx_sync();
+            vehicle_presentation_end();
+        }
+    }
+};
+
+void hle_offline_vehicle_render(PPCContext& ctx) {
+    DrivingPresentationScope driving(ctx, !frontend_presenting(), false);
+    ssne_call_original(ctx, game_address(0x80117434u), g_netplay_render_original);
+}
+
 void hle_netplay_render(PPCContext& ctx) {
     const bool sdk_nested_render=g_host_frame_dispatch.pending();
     if(!sdk_nested_render)g_host_frame_dispatch.begin_render(false);
@@ -1938,7 +1959,11 @@ void hle_netplay_render(PPCContext& ctx) {
             mark_native_decode_context(3);
         }
     };
-    if (frontend_presenting() || !g_netplay_world_ready || ctx.r[3]<0x80000000u || ctx.r[3]>(guest_ram_end()-0x1000u)) {
+    const bool world_view = !frontend_presenting() && g_netplay_world_ready &&
+        ctx.r[3]>=0x80000000u && ctx.r[3]<=guest_ram_end()-0x1000u;
+    DrivingPresentationScope driving(ctx, world_view && g_authoritative_gameplay && !replica_simulation(), true);
+    vehicle_mark_replica_draw(world_view && ctx.r[4] != 0);
+    if (!world_view) {
         ssne_call_original(ctx, game_address(0x80117434), g_netplay_render_original);
         return;
     }
@@ -1972,7 +1997,7 @@ void hle_netplay_render(PPCContext& ctx) {
     }
     ctx.r[4]=native_spectator_filter_render_mask(ctx.r[4]);
     ssne_call_original(ctx, game_address(0x80117434), g_netplay_render_original);
-    defer_host_tail=!sdk_nested_render && host_frame_pipeline_ready(scope.engine,ctx.r[13]) && hud_edges.restore_async_safe();
+    defer_host_tail=!driving.changed && !sdk_nested_render && host_frame_pipeline_ready(scope.engine,ctx.r[13]) && hud_edges.restore_async_safe();
     if(defer_host_tail){g_host_render_tail_pending=true;g_host_frame_dispatch.begin_render(true);}
 }
 
@@ -2179,49 +2204,50 @@ void install_werebull_progress_fix() {
     ssne_install_hook(kProgressUpdate, hle_werebull_progress);
 }
 
-// ---- vehicle physics at frame rates other than 60. The update of the drivable vehicles (801709A0, GenericVehicle:
-// the jeeps) runs int(frame time / (1/60) + 0.5) physics steps of 1/60 s per frame: none in frames shorter than
-// 1/120 s, one per frame between 60 and 120 fps (time running fast). While driving, the frame rate is held at 60
-// (in_vehicle), but a vehicle nobody drives is updated at any rate: above 120 fps the jeep dropped in after the first
-// fight of Splashdown in Xifengkou never landed (only its wheels were drawn, and it couldn't be entered) until a menu
-// (60 fps) or a long frame ran a step. Each vehicle now runs the steps its accumulated time is due, rounded with the
-// remainder carried: the frame time it sees is that many steps (0 in most frames above 120 fps). At 60 fps that is
-// one step per frame, as before.
+// GenericVehicle rounds elapsed time to whole console ticks. A short frame
+// would run no suspension or wheel integration at all. Subdivide this elapsed
+// interval, keeping the original frame delta for velocity and collision.
 const uint32_t kVehicleUpdateSig[6] = {0x9421FF08u, 0x7C0802A6u, 0xDBE100F0u, 0xBDE100ACu, 0x900100FCu, 0x7C7F1B78u};
-constexpr uint32_t kVehicleUpdate = 0x801709A0, kVehicleStep = 0x802235BC, kVehicleRound = 0x802235C0;
-PPCFunc g_orig_vehicle_update = nullptr;
-std::unordered_map<uint32_t, float> g_vehicle_time;  // per vehicle: time not yet stepped (in steps, -0.5 .. 0.5)
+PPCFunc g_orig_vehicle_update=nullptr;
 
 void hle_vehicle_update(PPCContext& ctx) {
-    uint32_t dt_addr = ctx.r[13] + 0xFFFF85F8u, dt_bits = mem_read32(dt_addr);
-    float step = u2f(mem_read32(kVehicleStep)), dt = u2f(dt_bits);
-    bool adjust = dt > 0 && dt < 0.25f;
-    uint32_t steps_bits = 0;
-    if (adjust) {
-        if (g_vehicle_time.size() > 64) g_vehicle_time.clear();  // vehicles of earlier levels
-        float& due = g_vehicle_time[ctx.r[3]];
-        due += dt / step;
-        float n = std::floor(due + 0.5f);
-        due -= n;
-        steps_bits = f2u(n * step);
-        mem_write32(dt_addr, steps_bits);
-    }
-    PPCFunc* slot = ssne_hook_slot(kVehicleUpdate);
-    *slot = nullptr;
-    g_orig_vehicle_update(ctx);
-    *slot = &hle_vehicle_update;
-    if (adjust && mem_read32(dt_addr) == steps_bits) mem_write32(dt_addr, dt_bits);
+    const float dt=u2f(mem_read32(ctx.r[13]-0x7A08u));
+    if(!(dt>0.f) || !std::isfinite(dt))return; // the native update divides by dt
+    const float count=std::max(1.f,std::ceil(dt*60.f-1e-6f));
+    struct NativeStep {
+        uint32_t address,saved;
+        NativeStep(uint32_t address,float step):address(address),saved(mem_read32(address)){mem_write32(address,f2u(step));}
+        ~NativeStep(){mem_write32(address,saved);}
+    } step(g_ver->vehicle_step,dt/count);
+    ssne_call_original(ctx,g_ver->vehicle_update,g_orig_vehicle_update);
 }
 
-void install_vehicle_step_fix() {
-    const SSNEFuncEntry* f = ssne_find_func(kVehicleUpdate);
-    if (!f || !code_matches(kVehicleUpdate, kVehicleUpdateSig) || u2f(mem_read32(kVehicleStep)) != 1.0f / 60 ||
-        u2f(mem_read32(kVehicleRound)) != 0.5f) {
-        fprintf(stdout, "[ssne] vehicle step fix: vehicle update not found (different game build?)\n");
-        return;
+bool install_vehicle_step_fix() {
+    const auto update=g_ver->vehicle_update,step=g_ver->vehicle_step;
+    const auto* f=ssne_find_func(update);
+    if(!f || !code_matches(update,kVehicleUpdateSig) || u2f(mem_read32(step))!=1.f/60.f ||
+       u2f(mem_read32(step+4))!=.5f){
+        fprintf(stdout,"[ssne] vehicle step fix: unsupported vehicle update\n");
+        return false;
     }
-    g_orig_vehicle_update = f->func;
-    ssne_install_hook(kVehicleUpdate, hle_vehicle_update);
+    g_orig_vehicle_update=f->func;
+    ssne_install_hook(update,hle_vehicle_update);
+    native_install_vehicle_camera(update);
+    // The native clock loads its sample array with lis/addi and stores the
+    // current delta with stfsx. Resolve the array from this disc revision.
+    const auto clock = game_address(0x8015544Cu);
+    const auto high = mem_read32(clock + 0x9C), low = mem_read32(clock + 0xA4);
+    const auto cursor = mem_read32(clock + 0x90);
+    g_vehicle_frame_samples = 0;
+    if ((high >> 16) == 0x3D60 && (low >> 16) == 0x396B && mem_read32(clock + 0xB4) == 0x7C2B552Eu &&
+        (cursor >> 16) == 0x814D && mem_read32(clock + 0xE4) == (0x910D0000u | (cursor & 0xFFFFu))) {
+        const auto samples = (high << 16) + int16_t(low & 0xFFFFu);
+        if (samples >= 0x80000000u && samples <= guest_ram_end() - 5 * sizeof(float)) {
+            g_vehicle_frame_samples = samples;
+            g_vehicle_frame_cursor_offset = int16_t(cursor & 0xFFFFu);
+        }
+    }
+    return true;
 }
 
 // ---- landing above 60 fps. An object's physics update (800914D0, enemies and other objects, not the player) sets
@@ -2315,10 +2341,7 @@ double g_fixed_dt = 0;
 std::atomic<double> g_game_time{0};
 
 void hle_frame_time(PPCContext& ctx) {
-    PPCFunc* slot = ssne_hook_slot(kFrameTime);
-    *slot = nullptr;
-    g_orig_frame_time(ctx);
-    *slot = &hle_frame_time;
+    advance_game_clock(ctx,g_orig_frame_time);
     if (g_fixed_dt > 0 && player_control_active()) ctx.ps0[1] = ctx.ps1[1] = g_fixed_dt;  // gameplay only
     g_game_time = g_game_time.load() + ctx.ps0[1];
 }
@@ -3115,9 +3138,7 @@ void install_network_sdk_hooks(){
         }
         ssne_install_hook(game_address(0x8015544C), g_authoritative_gameplay?hle_authoritative_time_step:hle_netplay_time_step);
         if(g_authoritative_gameplay){
-            const auto* vehicle=ssne_find_func(0x80170948u);
-            if(!vehicle || mem_read32(vehicle->address)!=0x9421FF08u)fatal("Unsupported native vehicle physics revision");
-            g_original_vehicle_physics=vehicle->func;ssne_install_hook(vehicle->address,hle_authoritative_vehicle_physics);
+            if(!install_vehicle_step_fix())fatal("Unsupported native vehicle physics revision");
             if(!ssne_find_func(0x8013FCD4u) || mem_read32(0x8013FCD4u)!=0x9421FF90u ||
                mem_read32(0x8013FCECu)!=0x83E30038u || mem_read32(0x8013F624u)!=0x480006B1u)
                 fatal("Unsupported native dynamic collider update revision");
@@ -3329,6 +3350,11 @@ void install_sdk_hooks() {
         install_werebull_progress_fix();
         if(!g_netplay_active){
             install_step_counter_fix();install_vehicle_step_fix();install_landing_fix();
+            const auto render_address = game_address(0x80117434u);
+            if (const auto* render = ssne_find_func(render_address); render && mem_read32(render_address) == 0x9421FF48u) {
+                g_netplay_render_original = render->func;
+                ssne_install_hook(render_address, hle_offline_vehicle_render);
+            }
             install_split_choice();install_frame_time();
         }
         install_cheats();

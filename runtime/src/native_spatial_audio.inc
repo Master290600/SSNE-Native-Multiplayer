@@ -4,7 +4,7 @@
 PPCFunc original_spatial_audio=nullptr,original_single_listener=nullptr;
 constexpr uint32_t spatial_voice_base=0x802D69C8u, spatial_voice_size=192u;
 constexpr unsigned spatial_voice_count=48;
-enum class SpatialSoundRange { Native, Pickup, Combat };
+enum class SpatialSoundRange { Native, Movement, Pickup, Combat };
 struct RangedSpatialVoice {
     uint32_t handle=0;
     float added_distance=0.f;
@@ -40,10 +40,11 @@ void limit_spatial_sound_range(uint32_t record,bool updating){
        (updating && (!voice.handle || voice.handle!=mem_read32(record+0xAC))))return;
     const auto distance=u2f(mem_read32(record+0x2C));
     if(!std::isfinite(distance) || distance<0.f)return;
-    // Keep nearby spatial sound on the native curve. A pickup is audible
-    // within a smaller radius than combat sounds, which include looping fire.
-    const bool pickup=voice.range==SpatialSoundRange::Pickup;
-    const float near_distance=pickup?8.f:28.f, far_distance=pickup?28.f:80.f;
+    // Retain the native curve beside the listener. Footsteps and swim
+    // strokes should fade within the immediate surroundings.
+    float near_distance=28.f, far_distance=80.f;
+    if(voice.range==SpatialSoundRange::Movement){near_distance=3.f;far_distance=18.f;}
+    if(voice.range==SpatialSoundRange::Pickup){near_distance=8.f;far_distance=28.f;}
     const float portion=std::clamp((distance-near_distance)/(far_distance-near_distance),0.f,1.f);
     const float square=portion*portion;
     const float padding=1000.f*square*square;

@@ -70,6 +70,7 @@
 #include "crosshair_renderer.h"
 
 #include "ssne/performance.h"
+#include "vehicle_present_clock.h"
 #include "ssne/native_cutscene.h"
 #include "ssne/game_addresses.h"
 #include "ssne/native_entity.h"
@@ -2720,6 +2721,21 @@ int main(int argc, char** argv) {
             }
         }
         g_loop_phase = "present (SwapWindow)";
+        if (new_frame && g_gpu) {
+            using Clock=std::chrono::steady_clock;
+            static port::VehiclePresentClock driving_present;
+            const auto stamp=(!g_set.vsync && !background)?ssne::gpu_presented_vehicle_draw():0u;
+            if (stamp) {
+                const auto ready=Clock::now();
+                const auto usec=std::chrono::duration_cast<std::chrono::microseconds>(ready.time_since_epoch()).count();
+                const auto wait=driving_present.wait_us(stamp,uint32_t(usec));
+                if (wait) {
+                    const auto deadline=ready+std::chrono::microseconds(wait);
+                    if (wait>350) std::this_thread::sleep_until(deadline-std::chrono::microseconds(250));
+                    while (Clock::now()<deadline) std::this_thread::yield();
+                }
+            } else driving_present.wait_us(0,0);
+        }
         auto swap_t0 = std::chrono::steady_clock::now();
         if (vulkan) {
             std::string error;

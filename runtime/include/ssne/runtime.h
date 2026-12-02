@@ -33,7 +33,7 @@ void log_message(const std::string& line);
 // Widescreen: horizontal field-of-view factor applied to the game's perspective projections
 // (1 = 4:3, 4/3 = 16:9, 7/4 = 21:9). Takes effect on the next projection the game computes.
 // Frame rate limit: 60 = the game's own VI-synced pacing (default), N > 60 = host-paced cap, 0 = unlimited.
-// While the player is in a vehicle the game runs at 60 fps whatever the limit (its physics need that step).
+// The gameplay limit applies on foot and while driving.
 void set_frame_limit(int fps);
 int frame_limit();
 void frame_limiter_wait();  // called by GX at each display copy

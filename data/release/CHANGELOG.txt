@@ -1,3 +1,11 @@
+SSNE-RECOOP-Native 1.2.8.5 (Windows x64, multiplayer build 268, protocol 72)
+
+  - Profile-optimized runtime and faster processing of common world geometry.
+  - Bots and players joining an ongoing game display their full character model when reusing a player slot.
+  - Driving respects the selected FPS limit. Vehicle movement follows elapsed frame time, and the chase camera retains its 60 FPS pullback during acceleration and turns at higher frame rates.
+  - Co-op bots follow drivers on foot and regroup when the vehicle stops. Bot decisions read only the gameplay data they use, and spread expensive path searches across decisions.
+  - Other players' and bots' footsteps fade with distance on the host and clients. Removed the faint square border around the original Uzi crosshair.
+
 SSNE-RECOOP-Native 1.2.8.4 (Windows x64, multiplayer build 267, protocol 72)
 
   - Improved client movement and camera transitions on steps, ledges, slopes, around doors and when swimming and jumping.
