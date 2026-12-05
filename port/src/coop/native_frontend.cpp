@@ -9,6 +9,7 @@
 #include "../crosshair_image.h"
 #include "ssne/custom_crosshair.h"
 #include "custom_level_menu.h"
+#include "native_bootstrap.h"
 #include "ssne/recomp_hooks.h"
 #include "ssne/runtime.h"
 #include "ssne/native_party.h"
@@ -39,6 +40,8 @@ constexpr unsigned group=0x148,title=group+1,first=group+2,description=group+6;
 constexpr unsigned result_connection=0x151,lobby_start=0x152,lobby_connection=0x153,lobby_bots=0x154,options_button=0x155,survival_button=0x156,custom_levels_button=0x157,lobby_map=0x158,lobby_ready_button=0x159,profile_skin_selector=0x15b,lobby_invite=0x169;
 // The native GUI looks up children by ID across retained menu panels.
 constexpr unsigned no_custom_levels_label=0x16c;
+constexpr unsigned extended_levels_button=0x16e;
+constexpr uint32_t native_text_row_init=0x800F24D0;
 enum class Page {Closed,Home,Host,Join,Connecting,Error,Bots,Connection,Rooms,Options,BrowserTools,InviteHost,InviteJoin,InviteStatus,OnlineSetup,SessionOptions,Direct};
 enum class Edit {None,Address,Pin,Port,Name,Invitation,HostName};
 bool name_field(Edit field){return field==Edit::Name || field==Edit::HostName;}
@@ -66,6 +69,7 @@ void save_options(){
 }
 
 PPCFunc open_original=nullptr,select_original=nullptr,destroy_original=nullptr,language_original=nullptr,scene_original=nullptr,pause_original=nullptr,gui_update_original=nullptr;
+PPCFunc text_row_init_original=nullptr;
 struct Storage {uint32_t heap=0,memory=0,extra=0;};
 struct Registry {uint32_t heap=0,memory=0,definitions=0,count=0;} registry;
 std::map<uint32_t,Storage> storage;
@@ -250,7 +254,19 @@ void footer_geometry(PPCContext& c,uint32_t node,float x,float y,float scale){
     const auto text=mem_read32(helper+8),vt=mem_read32(node+0x5c);
     if(readable(text,1))call(c,mem_read32(vt+0x74),node+int16_t(mem_read16(vt+0x70)),text);
 }
-void mouse_footer(PPCContext& c,uint32_t owner,unsigned root,unsigned id,unsigned offset,float x,float y,FrontText label,bool shown,bool enabled=true,float scale=.6f,float maximum=0.f){
+void init_text_row(PPCContext& c){
+    using main_exit_native::readable;
+    const auto node=c.r[3],definition=mem_read32(node+0x1c);
+    if(readable(definition,8) && mem_read16(definition+2)==extended_levels_button && mem_read16(definition+4)==0x4b){
+        const auto owner=mem_read32(node+0x20);
+        const auto footer=mem_read32(owner+0xbc);
+        // Put the switch text in the native foreground prompt layer, above
+        // the tinted footer panel that otherwise darkens its focus color.
+        if(readable(footer,0x44) && mem_read32(footer)==0x8021cab0u)c.r[4]=footer;
+    }
+    ssne_call_original(c,native_text_row_init,text_row_init_original);
+}
+void mouse_footer(PPCContext& c,uint32_t owner,unsigned root,unsigned id,unsigned offset,float x,float y,FrontText label,bool shown,bool enabled=true,float scale=.6f,float maximum=0.f,const char* caption=nullptr){
     const auto saved_gui=gui;const bool saved_pause=in_pause;gui=owner;in_pause=false;
     // Children need descriptors/text storage, never an unopened custom root.
     // A factory-created 148 without Open/Close remains linked and blocks loads.
@@ -280,7 +296,7 @@ void mouse_footer(PPCContext& c,uint32_t owner,unsigned root,unsigned id,unsigne
                 // Open can create the Type1 text helper and apply its original
                 // caption. Set our dynamic caption only after that step.
                 if(created || was_hidden)call(c,0x800FA3CC,node);
-                const std::string value=tr(label);const auto scratch=offset>=480?found->second.extra+1024+offset-480:found->second.memory+3584+offset;
+                const std::string value=caption?caption:tr(label);const auto scratch=offset>=480?found->second.extra+1024+offset-480:found->second.memory+3584+offset;
                 bool changed=created || was_hidden;for(unsigned i=0;i<=value.size() && i<90;++i)changed|=mem_read8(scratch+i)!=(i<value.size()?uint8_t(value[i]):0);
                 const auto retained=u2f(mem_read32(live_desc+0x54));
                 const float fitted=maximum>0 && !changed && retained>0 && retained<=scale?retained:scale;
@@ -336,10 +352,12 @@ void prepare_mouse_footers(PPCContext& c){
     }
     if(const auto custom_gui=custom_level_menu_gui();custom_gui && native_root_id(custom_gui)==0x4b){
         const bool available=custom_level_menu_available(c),has_levels=custom_level_menu_has_user_levels(c);
-        mouse_footer(c,custom_gui,0x4b,custom_levels_button,576,170.f,190.f,custom_level_menu_active()?FrontText::OriginalLevels:FrontText::CustomLevels,available,has_levels);
+        const bool campaign=extended_level_menu_available(c);
+        mouse_footer(c,custom_gui,0x4b,custom_levels_button,576,170.f,190.f,custom_level_menu_active()?FrontText::OriginalLevels:FrontText::CustomLevels,available&&(!campaign||has_levels),has_levels);
+        mouse_footer(c,custom_gui,0x4b,extended_levels_button,1480,170.f,campaign&&has_levels?162.f:190.f,FrontText::OriginalLevels,campaign,true,.55f,170.f,extended_level_menu_active()?nullptr:"Extended");
         // A separate disabled native caption never replaces the selected map
         // title/category. The PS2 carousel remains usable with no user maps.
-        mouse_footer(c,custom_gui,0x4b,no_custom_levels_label,960,170.f,165.f,FrontText::NoCustomLevels,available&&!has_levels,false,.34f);
+        mouse_footer(c,custom_gui,0x4b,no_custom_levels_label,960,170.f,165.f,FrontText::NoCustomLevels,available&&!has_levels&&!campaign,false,.34f);
     }
     if(!active())return;
     if(host() && gui && native_root_id(gui)==0xA7){
@@ -446,6 +464,7 @@ void select(PPCContext& c){
     if(id==lobby_invite && native_root_id(c.r[3])==0x9a){if(event==22 && active() && host() && native_lobby_visible() && c.r[3]==native_lobby_mouse_main())hotkey=8;return;}
     if(id==lobby_start || id==lobby_map || id==lobby_ready_button){if(event==22 && native_root_id(c.r[3])==0x9a)hotkey=id==lobby_start?7:id==lobby_map?5:6;return;}
     if(id==custom_levels_button){if(event==22)custom_level_menu_toggle(c,c.r[3]);return;}
+    if(id==extended_levels_button){if(event==22)extended_level_menu_toggle(c,c.r[3]);return;}
     if(id==survival_button){if(event==12)survival_details(c,c.r[3]);if(event==22)hotkey=4;return;}
     if(id==group){if(event==23 && !changing && visible){visible=false;editing=Edit::None;action=98;}return;}
     if(id==group+7 || id==group+8 || id==result_connection || id==lobby_connection || id==lobby_bots || id==options_button){if(!footer_root(id,native_root_id(c.r[3])))return;if(event==12 && id==options_button)focus=4;if(event==22)hotkey=id==options_button?3:(id==group+8 || id==lobby_bots)?2:1;return;}
@@ -822,7 +841,9 @@ void install_native_frontend(){
     gui_update_original=ssne_find_func(0x800F86C8)->func;ssne_install_hook(0x800F86C8,gui_update);
     scene_original=ssne_find_func(0x80155568)->func;ssne_install_hook(0x80155568,scene);
     profile_body_tick_original=ssne_find_func(0x80100a18)->func;ssne_install_hook(0x80100a18,profile_body_tick);
+    text_row_init_original=ssne_find_func(native_text_row_init)->func;ssne_install_hook(native_text_row_init,init_text_row);
     install_custom_level_menu();
+    install_extended_campaign();
 }
 bool native_frontend_visible(){return visible.load();}
 bool native_frontend_text_active(){return editing!=Edit::None;}
@@ -933,6 +954,7 @@ bool native_frontend_mouse_event(PPCContext& c,uint32_t owner,uint32_t,uint16_t 
         return true;
     }
     if(id==custom_levels_button && root==0x4b){if(event==22)custom_level_menu_toggle(c,owner);return true;}
+    if(id==extended_levels_button && root==0x4b){if(event==22)extended_level_menu_toggle(c,owner);return true;}
     if(id==survival_button && root==0xA7){if(event==12)survival_details(c,owner);if(event==22 && active() && host()){gui=owner;hotkey=4;}return true;}
     if(footer_root(id,root)){
         if(event==23)return false; // Back belongs to the current native root/page.

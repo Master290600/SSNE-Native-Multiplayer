@@ -6,7 +6,7 @@
 #include <utility>
 
 namespace port::coop {
-struct NativeLobbyLevel { std::string level; int64_t level_set = 0; int64_t difficulty = 1; uint32_t mode = 1; };
+struct NativeLobbyLevel { std::string level; int64_t level_set = 0; int64_t difficulty = 1; uint32_t mode = 1; bool extended = false; };
 // Owned by the guest thread. A complete map/difficulty choice is a proposal
 // until the host explicitly starts. A replacement stays private until complete.
 // Native confirmation closes the selector before calling its start callback,

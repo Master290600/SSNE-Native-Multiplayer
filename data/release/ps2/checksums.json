@@ -1,5 +1,5 @@
 {
-  "build": 268,
+  "build": 269,
   "protocol": 72,
   "dol_sha256": "c0b8ba71e0dd99ca632a2a6931db0a8f610d69c00a423d34c96a579eaa3710ad",
   "donor_sha256": "63896cb433b75f0fc8145b4fcaf8259ef0950272cbfc96187df56762aa04e3c4",
@@ -429,7 +429,7 @@
       "bytes": 4054
     }
   },
-  "kit_sha256": "e8cc2ca3a367ac69d34a7d1097c046f1e6344b21115baad227e6aa07cdea419e",
-  "content_sha256": "3335ea11d6f38344859dfabb21ce524d73c68c33ba3db6e923f0878e35876cbd",
+  "kit_sha256": "1344d8b2e9ddeaf9b1048c030c5abb958373b5afc328a9a58905c7b2db51d2c7",
+  "ps2_iso_sha256": "7b405945829671e651627719aebcc3faf75e38f49896635423334ed289f6671f",
   "content_revision": 249
 }

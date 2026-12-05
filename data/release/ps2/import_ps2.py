@@ -1,4 +1,4 @@
-"""Install the bundled multiplayer content using the local PAL GameCube data."""
+"""Convert optional multiplayer content from an owned PAL PS2 ISO."""
 from __future__ import annotations
 import argparse
 from contextlib import contextmanager
@@ -10,12 +10,14 @@ import shutil
 import struct
 import sys
 import tempfile
-import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "engine"))
-from ps2_content import Container, MAPS, SKINS
-from prepare_ps2_pack import encode, extend_database, merge_archives
+from ps2_content import Container, Iso, MAPS, SKINS
+from convert_ps2_maps import convert as convert_map
+from convert_ps2_skins import convert as convert_skin
+from ps2_menu import map_titles, read_menu
+from prepare_ps2_pack import extend_database, merge_archives
 from prepare_ps2_test_data import files, fst_tree, serialize
 from skin_text import extend as add_descriptions
 from dvd import next_extents
@@ -88,20 +90,7 @@ def retire_manual_launcher(root, scratch):
         return
     os.replace(old, saved)
 
-def materialize_map(package, name, donor):
-    # The payload ends where the common GameCube resources begin. Rebase their
-    # pointers into this world's address space using the player's own donor.
-    prefix = "maps/" + name
-    geometry = bytearray(package.read(prefix + ".data"))
-    offset = len(geometry)
-    fields = {field for field, in struct.iter_unpack(">I", package.read(prefix + ".rel"))}
-    geometry.extend(donor.image)
-    for field in donor.fields:
-        struct.pack_into(">I", geometry, offset + field, offset + donor.u(field))
-        fields.add(offset + field)
-    return encode(geometry, fields)
-
-def generate(recipe, root, package, scratch):
+def generate(recipe, root, disc, scratch):
     rows=recipe["rows"]
     originals=local(scratch,"originals"); originals.mkdir(exist_ok=True)
     stage=local(scratch,"stage");stage.mkdir(exist_ok=True)
@@ -129,8 +118,8 @@ def generate(recipe, root, package, scratch):
     def game_file(name,data):
         emit("game_data/files/"+name,data)
     skin_names=[]; skin_data=[]
-    for skin in SKINS:
-        wire = package.read("skins/" + skin + ".ssg")
+    for skin, disc_name in SKINS.items():
+        wire, _ = convert_skin(Container(disc.read("MULTI/" + disc_name + ".G")))
         name="Multiplayer/skin_"+skin+".ssg"
         game_file(name,wire);skin_names.append(name);skin_data.append(wire)
     all_name="Multiplayer/skin_all.ssg"
@@ -145,27 +134,32 @@ def generate(recipe, root, package, scratch):
     langs={"EnglishEUR.tdb":("6D7DC.TDB","Player Character"),"EnglishUSA.tdb":("6D7DC.TDB","Player Character"),
            "German.tdb":("GERMAN.TDB","Spieler-Figur"),"french.tdb":("FRENCH.TDB","Personnage")}
     for name,(source,label) in langs.items():
-        db=package.read("strings/" + source)
+        db=disc.read(source)
         data,_,_=add_descriptions(extend_database(base("files/"+name),db),db,label)
         game_file(name,data)
     members=sorted(skin_names+list(langs)+["base.cfg"],key=str.casefold)
     skin_manifest="SSNE-PS2-SKINS-1\n"+"".join(rows["game_data/files/"+n]["sha256"]+" "+n+"\n" for n in members)
     game_file("ps2-skin-content.txt",skin_manifest.encode("ascii"))
-    emit("Multiplayer/online-icon.png", package.read("online.png"))
+    previews, online=read_menu(disc)
+    titles=map_titles(disc.read("GERMAN.TDB"))
+    emit("Multiplayer/online-icon.png", online)
     donor=Container(local(root,"game_data/files/Levels/RlevelDM_2.ssw").read_bytes(),">")
     renames={}
     for idx,name in enumerate(MAPS,1):
         print(f"[{idx}/{len(MAPS)}] {name}",flush=True)
-        wire = materialize_map(package, name, donor)
-        metadata = package.read("maps/" + name + ".json")
-        title = json.loads(metadata)["display_name"]
+        wire, _ = convert_map(Container(disc.read("LEVELS/" + MAPS[name] + ".W")), donor)
+        title=titles[name]
+        metadata={"schema":1,"id":"ps2_"+name,"display_name":title,"base_level":"RlevelDM_2",
+                  "modes":28,"map_sha256":blob_hash(wire),"map":"map.ssw","preview":"preview.png"}
+        # Keep legacy descriptor bytes and network map identities intact.
+        wire_metadata=(json.dumps(metadata,indent=2,ensure_ascii=False)+"\n").replace("\n","\r\n").encode("utf-8")
         stem=title.translate(str.maketrans({"ä":"ae","ö":"oe","ü":"ue","Ä":"Ae","Ö":"Oe","Ü":"Ue","ß":"ss"})).replace(" ","_")
         level="Levels/"+stem+".ssw"
         renames["Levels/PS2_"+name+".ssw"]=level
         prefix="CustomLevels/ps2_"+name+"/"
         game_file(level,wire);emit(prefix+"map.ssw",wire)
-        emit(prefix+"level.json",metadata)
-        emit(prefix+"preview.png",package.read("maps/" + name + ".png"))
+        emit(prefix+"level.json",wire_metadata)
+        emit(prefix+"preview.png",previews[name])
     fst,boot=base("sys/fst.bin"),base("sys/boot.bin")
     for original_sizes in recipe["old_menu_extents"]:
         fst,boot=next_extents(fst,boot,original_sizes)
@@ -211,15 +205,20 @@ def remove_content(root, rows, scratch):
             pending.unlink(missing_ok=True)
     require(all(current(root,n)==row["base"] for n,row in rows.items()),
             "Final verification of the original GameCube content failed; retry Build Game.")
-    print("Original GameCube files verified. Bundled PS2 content removed.")
+    print("Original GameCube files verified. Optional PS2 content removed.")
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--game", type=Path, required=True, help="Windows PAL installation")
-    parser.add_argument("--remove", action="store_true", help="Restore the verified original GameCube files")
+    choice=parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--remove", action="store_true", help="Restore the verified original GameCube files")
+    choice.add_argument("--ps2-iso", type=Path, help="Your supported PS2 PAL disc image")
     args=parser.parse_args()
     root = args.game.resolve(strict=True)
     recipe=read_json(HERE/"checksums.json"); rows=recipe["rows"]
+    if args.ps2_iso is not None:
+        require(args.ps2_iso.is_file() and digest(args.ps2_iso)==recipe["ps2_iso_sha256"],
+                "Select the supported PAL PS2 ISO of Serious Sam: Next Encounter (SLES-52450).")
     require(current(root,"build-kit/multiplayer/runtime-kit.json")==recipe["kit_sha256"],"The matching Windows multiplayer build kit is required.")
     require(current(root,"game_data/sys/main.dol")==recipe["dol_sha256"] and current(root,"game_data/files/Levels/RlevelDM_2.ssw")==recipe["donor_sha256"],"Install your supported original GameCube PAL disc first.")
     scratch=local(root,".ssne-ps2-import-237")
@@ -227,8 +226,6 @@ def main():
         if args.remove:
             remove_content(root, rows, scratch)
             return
-        bundle=local(HERE,"ps2-content.zip")
-        require(bundle.is_file() and digest(bundle)==recipe["content_sha256"],"The multiplayer content package is missing or damaged. Extract the complete Windows release and retry Build Game.")
         changed=[]
         for name,row in rows.items():
             actual=current(root,name)
@@ -240,8 +237,11 @@ def main():
         stage=local(scratch,"stage")
         if not stage.is_dir() or not all(current(stage,n)==rows[n]["sha256"] for n in changed):
             require(shutil.disk_usage(root).free>=650*1024**2,"At least 650 MiB free space is required.")
-            with zipfile.ZipFile(bundle) as package:
-                stage=generate(recipe,root,package,scratch)
+            disc=Iso(args.ps2_iso)
+            try:
+                stage=generate(recipe,root,disc,scratch)
+            finally:
+                disc.stream.close()
         for name in changed:
             require(current(stage,name)==rows[name]["sha256"],"Incomplete conversion: "+name)
         # An interrupted commit can safely continue by recognizing completed entries.
@@ -260,7 +260,7 @@ def main():
 if __name__=="__main__":
     try:
         main()
-    except (OSError,ValueError,RuntimeError,KeyError,ImportError,struct.error,zipfile.BadZipFile) as exc:
+    except (OSError,ValueError,RuntimeError,KeyError,ImportError,struct.error) as exc:
         print("PS2 import: "+str(exc),file=sys.stderr)
         sys.exit(1)
 

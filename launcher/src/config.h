@@ -5,6 +5,7 @@
 struct LauncherConfig {
     std::string rom_path;
     std::string rom_sha1;       // hash of the disc that game_data was extracted from
+    std::string ps2_iso_path;
     std::string game_id;
     bool installed = false;     // game_data/ extracted from rom_sha1
     bool close_on_launch = true;

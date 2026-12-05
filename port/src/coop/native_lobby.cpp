@@ -1,6 +1,7 @@
 #include "native_lobby.h"
 #include "native_configuration.h"
 #include "native_bootstrap.h"
+#include "custom_level_menu.h"
 #include "native_frontend.h"
 #include "native_online_setup.h"
 #include "custom_levels_runtime.h"
@@ -711,8 +712,9 @@ void level_start(PPCContext& ctx){
     const auto* set=region==config.values.end()?nullptr:std::get_if<int64_t>(&region->second);
     // The Custom category borrows only the carousel's set1 table. Loading an
     // alias uses ordinary rules bounds and never persists that borrowed table.
-    const auto selected_set=name && find_custom_level(*name)?int64_t(0):set?*set:int64_t(0);
-    if(!config.error.empty() || !name || !set || !level_selection.confirm(parent,{*name,selected_set,1,survival_mode?5u:mode})){
+    const bool extended=mode==1 && !survival_mode && extended_level_menu_accepting();
+    const auto selected_set=extended || (name && find_custom_level(*name))?int64_t(0):set?*set:int64_t(0);
+    if(!config.error.empty() || !name || !set || !level_selection.confirm(parent,{*name,selected_set,1,survival_mode?5u:mode,extended})){
         ssne::log_message("[coop-native-lobby] level selection rejected: missing or invalid native selection");
         level_selection.reset();confirm_release.reset();return;
     }
@@ -773,7 +775,8 @@ void install_native_lobby(AuthoritativeServer* host,AuthoritativeClient* peer){
     uint64_t material_hash=14695981039346656037ull;for(unsigned i=0;i<0x700;++i){material_hash^=mem_read8(0x8012680c+i);material_hash*=1099511628211ull;}
     const auto material=ssne_find_func(0x8012680c);if(!material || material_hash!=0xbc9108d7d5adddb0ull)throw std::runtime_error("Native Ready image material revision differs");
     const auto previous_material=*ssne_hook_slot(0x8012680c);ready_material_original=previous_material?previous_material:material->func;ssne_install_hook(0x8012680c,ready_material);
-    difficulty_start_original=ssne_find_func(0x80101200)->func;ssne_install_hook(0x80101200,difficulty_start);
+    const auto previous_difficulty=*ssne_hook_slot(0x80101200);
+    difficulty_start_original=previous_difficulty?previous_difficulty:ssne_find_func(0x80101200)->func;ssne_install_hook(0x80101200,difficulty_start);
     struct Hook{uint32_t address;PPCFunc function;PPCFunc* original;};
     for(auto h:{Hook{0x801195C8u,load_player_skin_group,&skin_group_original},Hook{0x800FE9AC,level_confirm,&level_confirm_original},Hook{0x800FFFF8,level_start,&level_start_original},Hook{0x800FDF00,level_close,&level_close_original},Hook{0x800F31C8,sprite_update,&sprite_update_original},Hook{0x800F2F54,sprite_destroy,&sprite_destroy_original},Hook{0x800F2E50,sprite,&sprite_original},Hook{0x800FEBD0,make,&make_original},Hook{0x800FF5C0,open,&open_original},Hook{0x800FEE3C,destroy,&destroy_original},Hook{0x800FF808,close,&close_original},Hook{0x800FF3A0,profiles,&profiles_original},Hook{0x800FF454,layout,&layout_original},Hook{0x800FF8E4,update,&update_original}}){
         const auto f=ssne_find_func(h.address);if(!f)throw std::runtime_error("Original lobby handler unavailable");if(h.original){const auto previous=*ssne_hook_slot(h.address);*h.original=previous?previous:f->func;}ssne_install_hook(h.address,h.function);
@@ -876,6 +879,7 @@ uint32_t native_lobby_mouse_main(){for(const auto& [parent,p]:panels)if(p.opened
 std::array<uint32_t,8> native_lobby_mouse_guis(){for(const auto& [parent,p]:panels)if(p.opened)return p.gui;return {};}
 uint16_t filter_native_lobby_confirmation(uint16_t buttons){return confirm_release.filter(buttons,ssne::PAD_A|ssne::PAD_START|ssne::PAD_B);}
 std::optional<NativeLobbyLevel> take_native_lobby_level(){if(!server || !std::exchange(start_requested,false))return std::nullopt;return level_selection.take();}
+bool native_lobby_online(){return server || client;}
 bool native_lobby_has_level(){return selected_level_available.load();}
 namespace {
 int64_t lobby_integer(const std::shared_ptr<const WorldState>& world,const char* key){if(world){const auto field=world->mission.find(key);if(field!=world->mission.end())if(const auto value=std::get_if<int64_t>(&field->second))return *value;}return 0;}

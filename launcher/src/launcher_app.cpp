@@ -156,7 +156,27 @@ void LauncherApp::join_worker() {
 }
 
 void LauncherApp::on_file_dropped(const std::string& path) {
-    if (phase_ == Phase::Idle && !refresh_pending_.load()) select_rom(path);
+    if (phase_ != Phase::Idle || refresh_pending_.load()) return;
+#ifdef _WIN32
+    if(item_enabled(ITEM_PS2_DISC)){
+        std::ifstream disc(fs::u8path(path),std::ios::binary);
+        disc.seekg(16*2048+1);
+        char format[5]{};
+        if(disc.read(format,sizeof format) && std::string_view(format,sizeof format)=="CD001"){
+            select_ps2_iso(path);
+            return;
+        }
+    }
+#endif
+    select_rom(path);
+}
+
+void LauncherApp::select_ps2_iso(const std::string& path) {
+    if(path.empty())return;
+    cfg_.ps2_iso_path=path;
+    cfg_.include_ps2_content=true;
+    cfg_.save(config_path_);
+    refresh_target();
 }
 
 void LauncherApp::select_rom(const std::string& path) {
@@ -194,7 +214,8 @@ void LauncherApp::start_verify() {
 
 void LauncherApp::refresh_target(bool force_verify) {
     target_error_.clear();
-    target_valid_ = select_build_target(base_kit_, base_dir_, data_dir_, kit_, target_error_, cfg_.include_ps2_content);
+    const bool include_ps2=cfg_.include_ps2_content && !cfg_.ps2_iso_path.empty();
+    target_valid_ = select_build_target(base_kit_, base_dir_, data_dir_, kit_, target_error_, include_ps2);
     target_present_ = target_ready_ = false;
     if (target_valid_) {
         const auto play_exe=kit_.play_exe(base_dir_);
@@ -230,7 +251,9 @@ void LauncherApp::start_install(bool auto_launch) {
         build_step_.clear();
     }
     phase_ = extract ? Phase::Extracting : Phase::Building;
-    worker_ = std::thread([this, path, extract, auto_launch, include_ps2 = cfg_.include_ps2_content,
+    worker_ = std::thread([this, path, extract, auto_launch,
+                           include_ps2 = cfg_.include_ps2_content && !cfg_.ps2_iso_path.empty(),
+                           ps2_iso_path = cfg_.ps2_iso_path,
                            shortcut = cfg_.desktop_shortcut] {
         std::string err;
         bool ok = true;
@@ -247,6 +270,7 @@ void LauncherApp::start_install(bool auto_launch) {
         if (ok && kit_present_) {
             ok = select_build_target(base_kit_, base_dir_, data_dir_, selected, err, include_ps2);
             if (ok) {
+                selected.runtime.ps2_iso_path=ps2_iso_path;
                 phase_ = Phase::Building;
                 prog_done_ = 0; prog_total_ = 1000;
                 GameBuilder builder;
@@ -336,11 +360,11 @@ bool LauncherApp::item_enabled(int item) const {
     bool idle = phase_ == Phase::Idle;
     switch (item) {
 #ifdef _WIN32
-    case ITEM_PS2:
+    case ITEM_PS2: case ITEM_PS2_DISC:
         return idle && kit_present_ && (cfg_.game_id.empty() || cfg_.game_id == "G3BP9G" || kit_.target == BuildTarget::NativeMultiplayer);
     case ITEM_SHORTCUT: return idle;
 #else
-    case ITEM_PS2: case ITEM_SHORTCUT: return false;
+    case ITEM_PS2: case ITEM_PS2_DISC: case ITEM_SHORTCUT: return false;
 #endif
     case ITEM_EDITOR: return idle && cfg_.installed && platform::file_exists(data_dir_ + "/files/Levels/Rlevel1_1.ssw");
     case ITEM_PLAY: return idle && cfg_.installed && (kit_present_ || game_built());
@@ -367,9 +391,13 @@ void LauncherApp::activate(int item) {
     case ITEM_INSTALL: start_install(); break;
 #ifdef _WIN32
     case ITEM_PS2:
+        if(cfg_.ps2_iso_path.empty()){activate(ITEM_PS2_DISC);break;}
         cfg_.include_ps2_content = !cfg_.include_ps2_content;
         cfg_.save(config_path_);
         refresh_target();
+        break;
+    case ITEM_PS2_DISC:
+        select_ps2_iso(platform::open_file_dialog("Select your Serious Sam: Next Encounter PS2 PAL ISO"));
         break;
     case ITEM_SHORTCUT:
         cfg_.desktop_shortcut = !cfg_.desktop_shortcut;
@@ -685,9 +713,20 @@ void LauncherApp::draw_panel(ImVec2 p0, ImVec2 p1) {
     };
     const bool pal_options = cfg_.game_id.empty() || cfg_.game_id == "G3BP9G" || kit_.target == BuildTarget::NativeMultiplayer;
     if (pal_options && kit_present_) {
-        option(ITEM_PS2, 101, "Include PS2 maps and skins", cfg_.include_ps2_content);
+        option(ITEM_PS2, 101, "Include PS2 maps and skins", cfg_.include_ps2_content && !cfg_.ps2_iso_path.empty());
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
             ImGui::SetTooltip("For online play, choose the same content as the host.");
+        ImGui::BeginDisabled(!item_enabled(ITEM_PS2_DISC));
+        if(ImGui::Button("Select PS2 PAL ISO")){selected_=ITEM_PS2_DISC;activate(ITEM_PS2_DISC);}
+        test_rows_.push_back({103,"Select PS2 PAL ISO",item_enabled(ITEM_PS2_DISC),ImGui::GetItemRectMin(),ImGui::GetItemRectMax()});
+        ImGui::SameLine();
+        if(cfg_.ps2_iso_path.empty())ImGui::TextDisabled("Optional");
+        else {
+            const auto filename=fs::u8path(cfg_.ps2_iso_path).filename().u8string();
+            const std::string label(filename.begin(),filename.end());
+            ImGui::TextWrapped("%s",label.c_str());
+        }
+        ImGui::EndDisabled();
     }
     option(ITEM_SHORTCUT, 102, "Create desktop shortcut to game", cfg_.desktop_shortcut);
     ImGui::PopStyleVar(2);
@@ -809,6 +848,7 @@ void LauncherApp::save_test_state(const std::string& path, uint64_t sequence, ui
         {"output_exe",kit_.play_exe(base_dir_)},{"build_output_exe",kit_.output_exe(base_dir_)},{"working_directory",kit_.working_directory(base_dir_)}});
     (*state.object())["editor_open"]=editor_open_;
     (*state.object())["include_ps2_content"]=cfg_.include_ps2_content;
+    (*state.object())["ps2_iso_selected"]=!cfg_.ps2_iso_path.empty();
     (*state.object())["desktop_shortcut"]=cfg_.desktop_shortcut;
     if (auto* window = SDL_GL_GetCurrentWindow()) {
         int width = 0, height = 0, x = 0, y = 0;

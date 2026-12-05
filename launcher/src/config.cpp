@@ -14,6 +14,7 @@ bool LauncherConfig::load(const std::string& path) {
         if (!v.empty() && v.back() == '\r') v.pop_back();
         if (k == "rom_path") rom_path = v;
         else if (k == "rom_sha1") rom_sha1 = v;
+        else if (k == "ps2_iso_path") ps2_iso_path = v;
         else if (k == "game_id") game_id = v;
         else if (k == "installed") installed = v == "1";
         else if (k == "close_on_launch") close_on_launch = v == "1";
@@ -31,6 +32,7 @@ bool LauncherConfig::save(const std::string& path) const {
     if (!out) return false;
     out << "rom_path=" << rom_path << "\n"
         << "rom_sha1=" << rom_sha1 << "\n"
+        << "ps2_iso_path=" << ps2_iso_path << "\n"
         << "game_id=" << game_id << "\n"
         << "installed=" << (installed ? 1 : 0) << "\n"
         << "close_on_launch=" << (close_on_launch ? 1 : 0) << "\n"

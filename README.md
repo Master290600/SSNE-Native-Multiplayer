@@ -13,7 +13,9 @@ game locally from your own supported GameCube disc image.
 
 **Known issues:** Bots and the Survival game mode may still have bugs.
 
-Build Game also installs the 15 official PS2 multiplayer maps, their previews, six player skins and the Online menu icon from the included content pack. Your European GameCube disc is the only disc you need.
+For the optional PS2 multiplayer maps and skins, choose **Select PS2 PAL ISO** and select your own supported PS2 disc image (SLES-52450). **Build Game** converts the maps and skins locally. The European GameCube disc remains the basis of the game.
+
+Choose **Extended** in the campaign's level selection for the 42-stage route. Each completed stage unlocks the following one for the profile that started the campaign.
 
 The launcher includes **Map Editor (Alpha 0.13)**. Open **Map Editor** after building the game to edit a level, place enemies or create triggers. Press **F1** in the editor for a guided exercise in your game language. [Map Editor guide](docs/MAP-EDITOR.md)
 

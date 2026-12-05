@@ -7,6 +7,7 @@
 #include "native_boss_hud_mission.h"
 #include "native_lifecycle.h"
 #include "native_campaign_verification.h"
+#include "extended_campaign.h"
 #include "native_vehicle.h"
 #include "native_presentation.h"
 #include "native_lobby.h"
@@ -522,6 +523,7 @@ void NativeSession::tick(PPCContext& ctx,uint64_t tick) {
         else if(tick%60>=30 && tick%60<33)bootstrap.buttons=ssne::PAD_A;
     }
     if(server_) {
+        update_extended_coop_campaign(setup_);
         if(queued_){std::string why;if(!apply_native_lobby_skin_choices(ctx,why))report(why);}
         std::optional<bool> menu_request;
         {std::lock_guard lock(lobby_mutex_);menu_request=std::exchange(lobby_campaign_request_,std::nullopt);}
@@ -540,6 +542,8 @@ void NativeSession::tick(PPCContext& ctx,uint64_t tick) {
             if(native_rules.error.empty())for(const auto& [key,value]:native_rules.values)if(key.starts_with(std::string(native_rules_prefix(selected_mode))+"."))selected_setup[key]=value;
             selected_setup["GameSetup.RulesCoop.LevelSet"]=selected->level_set;
             selected_setup["GameSetup.RulesCoop.Difficulty"]=selected->difficulty;
+            selected_setup.erase(extended_campaign_property);
+            if(selected->extended)selected_setup[extended_campaign_property]=int64_t(1);
             for(auto it=selected_setup.begin();it!=selected_setup.end();)if(it->first.starts_with("Session.Survival.") || it->first=="Session.CustomMode")it=selected_setup.erase(it);else ++it;
             if(survival){
                 selected_setup["Session.Survival.Active"]=int64_t(1);selected_setup["Session.CustomMode"]=int64_t(5);
@@ -564,6 +568,7 @@ void NativeSession::tick(PPCContext& ctx,uint64_t tick) {
             std::string error;
             if(bind_custom_level_identity(request.level,request.mode,request.game_setup,error) && queue_native_coop_level(ctx,request,error)){
                 level_=request.level;setup_=std::move(request.game_setup);setup_[std::string(native_rules_prefix(request.mode))+".Level"]=level_;
+                update_extended_coop_campaign(setup_);
                 report("original lobby selection queued: "+level_+" difficulty="+std::to_string(selected->difficulty));
             }else{server_->cancel_lobby_game();cancel_native_lobby_level_selection();report("Cannot start selected campaign level: "+error);}
         }
@@ -2374,7 +2379,9 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
         const auto received=client_->world_sample();auto state=received.world;if(!queued_ || !state->revision || state->entities.empty() || state->revision==last_revision_ || mem_read32(ssne::game_address(0x802DB0E0))!=4)return;
         if(!custom_content_ok(context,*state))return;
         if(level_loading_) {
-            const auto active=native_active_level();const auto local=native_.capture(frame);
+            // Spawn-waiting actors already have identities, but their pose
+            // matrices are uninitialized until a safe placement is available.
+            const auto active=native_active_level();const auto local=native_.capture_bindings();
             // A same-level rewind leaves the old level name and all its players
             // visible until the queued native loader starts. They are not proof
             // of completion: resuming effects there can dereference freed assets.

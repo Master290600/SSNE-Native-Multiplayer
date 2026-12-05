@@ -1,9 +1,12 @@
 #include "custom_level_menu.h"
+#include "extended_campaign.h"
+#include "native_bootstrap.h"
 #include "custom_levels_runtime.h"
 #include "ps2_multiplayer_maps.h"
 #include "native_configuration.h"
 #include "native_frontend.h"
 #include "native_lobby.h"
+#include "native_lobby_map_view.h"
 #include "../crosshair_image.h"
 #include "../native_crosshair.h"
 #include "ssne/custom_crosshair.h"
@@ -22,6 +25,7 @@
 
 namespace port::coop { namespace {
 constexpr uint32_t counts=0x8021a770,records=0x8023ac78,borrowed_set=1;
+constexpr unsigned extended_category=3;
 constexpr uint32_t prepare_address=0x800fd1c4,close_address=0x800fdcfc;
 constexpr uint32_t refresh_address=0x800fe2cc,category_address=0x800feaac;
 constexpr uint32_t open_address=0x800fd07c,accept_address=0x800fe9ac;
@@ -35,8 +39,9 @@ PPCFunc original_sprite_image=nullptr,original_sprite_destroy=nullptr;
 PPCFunc original_world_record=nullptr;
 uint32_t guest_memory=0,guest_heap=0,owner_gui=0,owner=0,old_count=0,old_records=0;
 bool installed=false,active=false,merged=false,building=false;
+bool extended=false,accepting_extended=false;
 bool image_hooks_installed=false;
-bool table_active(){return active || merged;}
+bool table_active(){return active || merged || extended;}
 std::vector<const gc::custom::Level*> entries;
 std::map<std::string,uint32_t> base_names;
 std::map<std::string,std::shared_ptr<const ssne::CustomCrosshairImage>> images;
@@ -60,7 +65,7 @@ std::string pal_text(const std::string& utf8){
 }
 unsigned mode(PPCContext& c){return native_lobby_survival()?5:word(c.r[13]-0x69d4);}
 unsigned original_category_for_mode(PPCContext& c){return mode(c)>=2?1u:0u;}
-uint32_t base_record(const std::string& name){
+uint32_t base_record(std::string_view name){
     for(unsigned set=0;set<3;++set){const auto count=table_active() && set==borrowed_set?old_count:word(counts+set*4),table=table_active() && set==borrowed_set?old_records:word(records+set*4);
         if(count>256 || !readable(table,count*12))continue;
         for(unsigned n=0;n<count;++n)if(text(word(table+n*12+8))==name)return table+n*12;
@@ -99,7 +104,7 @@ void restore_table(){
     // Both the default merged list and the optional custom list borrow only
     // the original set1 slot. Campaign and Lost Levels tables never change.
     mem_write32(counts+borrowed_set*4,old_count);mem_write32(records+borrowed_set*4,old_records);
-    active=merged=false;ssne::gx_custom_menu_image_scope({});
+    active=merged=extended=false;ssne::gx_custom_menu_image_scope({});
 }
 std::shared_ptr<const ssne::CustomCrosshairImage> preview(const gc::custom::Level& level){
     if(const auto old=images.find(level.alias);old!=images.end())return old->second;
@@ -121,6 +126,15 @@ std::shared_ptr<const ssne::CustomCrosshairImage> preview(const gc::custom::Leve
     images.emplace(level.alias,result);return result;
 }
 void refresh_labels(PPCContext& c){
+    if(extended){
+        const auto selected=word(owner+0x30);
+        const auto count=word(counts+borrowed_set*4);
+        if(selected>=count)return;
+        const auto chapter=lobby_map_native::localized(c,word(guest_memory+selected*12));
+        set_text(c,0x4d,chapter.empty()?"Extended":chapter+" - Extended",guest_memory+73728);
+        last_language=native_menu_language();
+        return;
+    }
     if(!table_active() || !guest_memory || !readable(owner,0x54) || entries.empty())return;
     const auto selected=word(owner+0x30);if(selected>=entries.size())return;
     restore_score_visibility();
@@ -134,11 +148,25 @@ void refresh_labels(PPCContext& c){
     for(unsigned id=0x50;id<=0x58;++id)if(const auto node=item(c,owner_gui,id)){const auto d=word(node+0x1c);if(readable(d,16)){score_visibility.try_emplace(d,(word(d+0xc)&0x20u)!=0);mem_write32(d+0xc,word(d+0xc)|0x20u);}}
     last_language=native_menu_language();
 }
-void prepare_records(PPCContext& c,uint32_t gui,uint32_t parent,bool include_original=false){
-    auto added=include_original?bundled_eligible(c):eligible(c);if(added.empty())return;
+void prepare_records(PPCContext& c,uint32_t gui,uint32_t parent,bool include_original=false,bool use_extended=false){
+    auto added=use_extended?std::vector<const gc::custom::Level*>{}:include_original?bundled_eligible(c):eligible(c);
+    if(added.empty() && !use_extended)return;
     if(!guest_memory){guest_heap=word(c.r[13]-0x6de0);guest_memory=call(c,0x80116084,guest_heap,memory_bytes);if(!guest_memory)throw std::runtime_error("Custom level menu allocation failed");}
     old_count=word(counts+borrowed_set*4);old_records=word(records+borrowed_set*4);
     if(!old_count || old_count>256 || !readable(old_records,old_count*12))throw std::runtime_error("Original map category is unavailable");
+    if(use_extended){
+        unsigned i=0;
+        const auto unlocked=extended_campaign_unlocked_levels();
+        for(const auto& stage:std::span(extended_campaign).first(unlocked)){
+            const auto source=base_record(stage.level);
+            if(!source)throw std::runtime_error("Extended campaign map is unavailable: "+std::string(stage.level));
+            const auto row=guest_memory+i++*12;
+            for(unsigned offset=0;offset<12;offset+=4)mem_write32(row+offset,word(source+offset));
+        }
+        entries.clear();base_names.clear();owner_gui=gui;owner=parent;extended=true;
+        mem_write32(records+borrowed_set*4,guest_memory);mem_write32(counts+borrowed_set*4,i);
+        return;
+    }
     const unsigned first=include_original?old_count:0;
     if(first+added.size()>max_entries)throw std::runtime_error("Combined multiplayer map category is too large");
     entries.assign(first,nullptr);entries.insert(entries.end(),added.begin(),added.end());
@@ -157,23 +185,28 @@ void prepare_records(PPCContext& c,uint32_t gui,uint32_t parent,bool include_ori
 }
 void rebuild(PPCContext& c,bool custom,unsigned category=0){
     const auto gui=owner_gui,parent=owner;if(!gui || !parent)return;
+    const bool use_extended=category==extended_category;
     call(c,close_address,parent);restore_table();
-    if(custom){prepare_records(c,gui,parent);if(!active)return;}
+    if(use_extended)prepare_records(c,gui,parent,false,true);
+    else if(custom){prepare_records(c,gui,parent);if(!active)return;}
     else if(category==borrowed_set && !bundled_eligible(c).empty())prepare_records(c,gui,parent,true);
-    const auto actual_mode=word(c.r[13]-0x69d4);if(custom)mem_write32(c.r[13]-0x69d4,2);
-    building=true;call(c,prepare_address,parent,gui,custom?borrowed_set:category);building=false;
+    const auto actual_mode=word(c.r[13]-0x69d4);if(custom || use_extended)mem_write32(c.r[13]-0x69d4,2);
+    building=true;call(c,prepare_address,parent,gui,custom || use_extended?borrowed_set:category);building=false;
     mem_write32(c.r[13]-0x69d4,actual_mode);
     const auto event=c.r[1]-0x100;for(unsigned i=0;i<0x20;i+=4)mem_write32(event+i,0);mem_write32(event+0x10,parent);
     call(c,refresh_address,gui,event);call(c,0x800f86c8,gui);
-    ssne::log_message(std::string("[custom-level-menu] category=")+(custom?"custom":"original")+" count="+std::to_string(word(parent+0x2c)));
+    ssne::log_message(std::string("[custom-level-menu] category=")+(use_extended?"extended":custom?"custom":"original")+" count="+std::to_string(word(parent+0x2c)));
 }
 void open_hook(PPCContext& c){
     if(table_active())restore_table();owner_gui=c.r[3];owner=word(c.r[4]+0x10);
+    if(mode(c)<2 && !native_lobby_online())cancel_extended_solo_selection();
     ssne_call_original(c,open_address,original_open);
-    if(!eligible(c).empty()){
+    if(mode(c)<2 || !eligible(c).empty()){
         const auto gui=owner_gui,parent=owner;auto bind=c;bind.r[1]-=0x200;bind.msr&=~0x8000u;mem_write32(bind.r[1],c.r[1]);bind.r[3]=gui;bind.r[4]=parent;bind.r[5]=0x4b;bind.r[6]=25;bind.r[7]=category_address;ssne_call(bind,0x800f6c14);
-        const auto rules=call(c,0x8016742c);const auto config=read_native_configuration(rules);
-        if(const auto found=config.values.find("Level");found!=config.values.end())if(const auto alias=std::get_if<std::string>(&found->second);alias && find_custom_level(*alias) && !(merged && bundled_level(*find_custom_level(*alias))))rebuild(c,true);
+        if(!eligible(c).empty()){
+            const auto rules=call(c,0x8016742c);const auto config=read_native_configuration(rules);
+            if(const auto found=config.values.find("Level");found!=config.values.end())if(const auto alias=std::get_if<std::string>(&found->second);alias && find_custom_level(*alias) && !(merged && bundled_level(*find_custom_level(*alias))))rebuild(c,true);
+        }
     }
 }
 void prepare_hook(PPCContext& c){
@@ -187,7 +220,7 @@ void prepare_hook(PPCContext& c){
 }
 void close_hook(PPCContext& c){const auto parent=c.r[3];ssne_call_original(c,close_address,original_close);if(!building && parent==owner)restore_table();}
 void refresh_hook(PPCContext& c){
-    const bool custom=active && word(c.r[4]+0x10)==owner;const auto actual=word(c.r[13]-0x69d4);
+    const bool custom=(active || extended) && word(c.r[4]+0x10)==owner;const auto actual=word(c.r[13]-0x69d4);
     if(custom)mem_write32(c.r[13]-0x69d4,2);
     if(table_active())restore_score_visibility();
     ssne_call_original(c,refresh_address,original_refresh);
@@ -195,20 +228,36 @@ void refresh_hook(PPCContext& c){
     if(table_active())refresh_labels(c);
 }
 void category_hook(PPCContext& c){
-    if(eligible(c).empty()){ssne_call_original(c,category_address,original_category);return;}
+    const bool has_custom=!eligible(c).empty();
+    const bool campaign=mode(c)<2;
+    if(!campaign && !has_custom){ssne_call_original(c,category_address,original_category);return;}
     const auto event=word(c.r[4]+0x14),parent=word(c.r[4]+0x10);
     owner_gui=c.r[3];owner=parent;
     if(event!=25){ssne_call_original(c,category_address,original_category);if(table_active())refresh_labels(c);return;}
     call(c,0x800f9b74,0x1c7);
     if(active)rebuild(c,false,original_category_for_mode(c));
-    else if(word(parent+0x48)==2 || mode(c)>=2)rebuild(c,true);
+    else if(extended)rebuild(c,has_custom,0);
+    else if(word(parent+0x48)==2)rebuild(c,false,extended_category);
+    else if(!campaign)rebuild(c,true);
     else{
         // Keep the native Lost Levels gate; a new catalogue never unlocks it.
         const auto scratch=c.r[1]-0x80;guest_text(scratch,"Rlevel1_3");
-        if(call(c,0x800c32f8,scratch))rebuild(c,false,2);else rebuild(c,true);
+        if(call(c,0x800c32f8,scratch))rebuild(c,false,2);else rebuild(c,false,extended_category);
     }
 }
-void accept_hook(PPCContext& c){ssne_call_original(c,accept_address,original_accept);normalize_rules(c);}
+void accept_hook(PPCContext& c){
+    const auto parent=word(c.r[4]+0x10);
+    accepting_extended=extended && parent==owner && word(parent+0x30)<word(counts+borrowed_set*4);
+    const bool solo=mode(c)<2 && !native_lobby_online() && parent==owner && word(parent+0x30)<word(parent+0x2c);
+    ssne_call_original(c,accept_address,original_accept);
+    if(solo)select_extended_solo_campaign(accepting_extended);
+    if(accepting_extended){
+        const auto rules=call(c,0x8016742c);
+        if(rules){std::string error;write_native_configuration(c,rules,{{"LevelSet",int64_t(0)}},"LevelSet",error);}
+    }
+    accepting_extended=false;
+    normalize_rules(c);
+}
 void world_record_hook(PPCContext& c){
     // Continue/lobby metadata lookups must recognize an alias even after its
     // carousel resources have closed. The immutable original base record is
@@ -256,7 +305,7 @@ void bind_native_menu_image(uint32_t sprite,std::shared_ptr<const ssne::CustomCr
 }
 void install_custom_level_menu(){
     ensure_menu_image_hooks();
-    if(installed || custom_levels_available().empty())return;
+    if(installed)return;
     if(word(0x80000000)!=0x47334250u)throw std::runtime_error("Custom level menu requires the PAL game");
     struct Hook{uint32_t address;PPCFunc hook;PPCFunc* original;};
     const std::array hooks{Hook{open_address,open_hook,&original_open},Hook{prepare_address,prepare_hook,&original_prepare},Hook{close_address,close_hook,&original_close},Hook{refresh_address,refresh_hook,&original_refresh},Hook{category_address,category_hook,&original_category},Hook{accept_address,accept_hook,&original_accept},Hook{world_record_address,world_record_hook,&original_world_record}};
@@ -280,6 +329,15 @@ std::string custom_level_menu_category(const gc::custom::Level& level,unsigned l
 bool custom_level_menu_available(PPCContext&){return installed;}
 bool custom_level_menu_has_user_levels(PPCContext& c){return installed && !eligible(c).empty();}
 bool custom_level_menu_active(){return active;}
+bool extended_level_menu_available(PPCContext& c){return installed && mode(c)<2;}
+bool extended_level_menu_active(){return extended;}
+bool extended_level_menu_accepting(){return accepting_extended;}
+uint32_t native_campaign_level_name(std::string_view level){const auto row=base_record(level);return row?word(row+8):0;}
+void extended_level_menu_toggle(PPCContext& c,uint32_t gui){
+    if(!extended_level_menu_available(c) || gui!=owner_gui || !owner)return;
+    call(c,0x800f9b74,0x1c7);
+    rebuild(c,false,extended?0:extended_category);
+}
 uint32_t custom_level_menu_gui(){return owner_gui;}
 void custom_level_menu_toggle(PPCContext& c,uint32_t gui){if(!installed || eligible(c).empty())return;owner_gui=gui;if(!owner)return;call(c,0x800f9b74,0x1c7);rebuild(c,!active,original_category_for_mode(c));}
 void custom_level_menu_forget_gui(PPCContext& c,uint32_t gui){
@@ -288,7 +346,7 @@ void custom_level_menu_forget_gui(PPCContext& c,uint32_t gui){
 }
 std::string custom_level_menu_diagnostics(){
     const auto selected=word(owner+0x30);const auto* level=table_active() && selected<entries.size()?entries[selected]:nullptr;
-    std::ostringstream out;out<<"{\"installed\":"<<installed<<",\"active\":"<<active<<",\"merged\":"<<merged<<",\"standard_bundled\":"<<merged<<",\"original_count\":"<<(merged?old_count:0)<<",\"bundled_count\":"<<(merged?entries.size()-old_count:0)<<",\"gui\":"<<owner_gui<<",\"owner\":"<<owner<<",\"count\":"<<(table_active()?entries.size():0)<<",\"selected\":"<<selected<<",\"alias\":"<<json_quote(level?level->alias:"")<<",\"title\":"<<json_quote(level?level->title:"")<<",\"preview_matches\":"<<image_matches<<",\"rendered_custom_previews\":"<<ssne::custom_menu_image_replacements()<<",\"loaded_images\":"<<images.size()<<",\"original_table_restored\":"<<(!table_active() && (!old_records || (word(records+4)==old_records && word(counts+4)==old_count)))<<"}";return out.str();
+    std::ostringstream out;out<<"{\"installed\":"<<installed<<",\"active\":"<<active<<",\"extended\":"<<extended<<",\"merged\":"<<merged<<",\"standard_bundled\":"<<merged<<",\"original_count\":"<<(merged?old_count:0)<<",\"bundled_count\":"<<(merged?entries.size()-old_count:0)<<",\"gui\":"<<owner_gui<<",\"owner\":"<<owner<<",\"count\":"<<(extended?word(counts+borrowed_set*4):table_active()?entries.size():0)<<",\"selected\":"<<selected<<",\"alias\":"<<json_quote(level?level->alias:"")<<",\"title\":"<<json_quote(level?level->title:"")<<",\"preview_matches\":"<<image_matches<<",\"rendered_custom_previews\":"<<ssne::custom_menu_image_replacements()<<",\"loaded_images\":"<<images.size()<<",\"original_table_restored\":"<<(!table_active() && (!old_records || (word(records+4)==old_records && word(counts+4)==old_count)))<<"}";return out.str();
 }
 void custom_level_menu_frame(PPCContext& c){
     if(custom_levels_generation()!=catalog_generation)custom_level_menu_catalog_changed(c);

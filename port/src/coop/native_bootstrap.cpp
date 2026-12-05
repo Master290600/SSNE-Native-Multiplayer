@@ -1,5 +1,10 @@
 #include "native_bootstrap.h"
+#include "custom_level_menu.h"
+#include "extended_campaign.h"
+#include "checkpoint_file.h"
 #include "custom_levels_runtime.h"
+#include "native_lobby.h"
+#include "ssne/exi.h"
 #include "ssne/native_party.h"
 #include "ssne/native_survival.h"
 #include "ssne/game_addresses.h"
@@ -10,10 +15,145 @@
 #include <chrono>
 #include <charconv>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
+#include <tuple>
 #include "ssne/runtime.h"
 namespace port::coop {
 #include "native_credits.inc"
+namespace {
+constexpr uint32_t world_link_event=0x80086C20, difficulty_confirm=0x80101200;
+PPCFunc original_world_link=nullptr,original_difficulty_confirm=nullptr;
+std::optional<bool> solo_selection;
+bool coop_extended=false;
+
+std::span<const std::array<float,3>> campaign_start_anchors(){
+    const auto current=native_active_level();
+    if(!current || !same_campaign_level(*current,"Rlevel1_3"))return {};
+    // Praetorian Camp starts in a narrow recess. The entrance passage before
+    // the first gate accommodates the extra players from that same start.
+    static constexpr std::array<std::array<float,3>,12> passage{{
+        {-408.25f,0.f,667.f},{-408.25f,0.f,671.f},{-408.25f,0.f,675.f},
+        {-408.25f,0.f,679.f},{-408.25f,0.f,683.f},{-408.25f,0.f,687.f},
+        {-408.25f,0.f,691.f},{-408.25f,0.f,695.f},{-406.f,0.f,683.f},
+        {-410.5f,0.f,683.f},{-406.f,0.f,691.f},{-410.5f,0.f,691.f}
+    }};
+    return passage;
+}
+
+std::filesystem::path campaign_profile_file(std::string_view suffix){
+    const auto card=ssne::exi_memcard_path();
+    if(card.empty())return {};
+    const auto config=read_native_configuration(native_global_configuration(),"GameSetup.Player1");
+    const auto field=config.values.find("GameSetup.Player1.Profile");
+    const auto* profile=field==config.values.end()?nullptr:std::get_if<int64_t>(&field->second);
+    if(!profile || *profile<0)return {};
+    return std::filesystem::u8path(card+".profile-"+std::to_string(*profile)+std::string(suffix));
+}
+
+bool solo_campaign_extended(){
+    const auto path=campaign_profile_file(".extended");
+    if(path.empty())return false;
+    std::ifstream saved(path);
+    int version=0;return bool(saved>>version) && version==1;
+}
+
+void campaign_difficulty_confirm(PPCContext& context){
+    if(mem_read32(context.r[13]-0x69d4)<2 && !native_lobby_online() && solo_selection){
+        const auto path=campaign_profile_file(".extended");
+        if(!path.empty()){
+            // Associate the route with the selected profile on its own memory
+            // card. The game still owns and writes the actual campaign save.
+            if(*solo_selection){
+                std::ofstream out(path,std::ios::trunc);
+                out<<"1\n";out.close();
+                if(!out)ssne::log_message("[extended-campaign] could not save solo route selection");
+            }else{
+                std::error_code error;std::filesystem::remove(path,error);
+                if(error)ssne::log_message("[extended-campaign] could not clear solo route selection");
+            }
+        }
+        solo_selection.reset();
+    }
+    ssne_call_original(context,difficulty_confirm,original_difficulty_confirm);
+}
+
+void campaign_world_link(PPCContext& context){
+    const auto original=[&]{ssne_call_original(context,world_link_event,original_world_link);};
+    const auto mode=mem_read32(context.r[13]-0x69d4);
+    const bool online=native_lobby_online();
+    const auto pending_address=context.r[13]-0x69e8;
+    if(mem_read32(context.r[4])!=13 || mode>1 || mem_read32(pending_address) ||
+       (online ? (!coop_extended || ssne::netplay_local_player()!=0) : !solo_campaign_extended())){
+        original();return;
+    }
+    const auto current=native_active_level();
+    if(!current){original();return;}
+    const auto stage=extended_campaign_stage(*current);
+    if(!stage || stage+1==extended_campaign.end()){original();return;}
+    const auto config=mem_read32(context.r[3]+0x54);
+    const auto name=mem_read32(config+4);
+    const auto end=mem_read16(config+8);
+    std::string target;
+    if(name>=0x80000000u && name<=ssne::guest_ram_end()-64)
+        for(unsigned i=0;i<64 && mem_read8(name+i);++i)target+=char(mem_read8(name+i));
+    const auto next=extended_campaign_redirect(*current,target,end==1);
+    const auto next_name=next.empty()?0:native_campaign_level_name(next);
+    if(next_name){
+        struct RestoreLink {
+            uint32_t config,name;
+            uint16_t end;
+            ~RestoreLink(){mem_write32(config+4,name);mem_write16(config+8,end);}
+        } restore{config,name,end};
+        mem_write32(config+4,next_name);mem_write16(config+8,0);
+        ssne::log_message("[extended-campaign] "+*current+" -> "+std::string(next));
+        original();
+    }else original();
+    const auto count=unsigned(stage-extended_campaign.data())+1;
+    const auto selected=next_name?next:std::string_view(target);
+    if(!mem_read32(pending_address) || !same_campaign_level(selected,stage[1].level) ||
+       count!=extended_campaign_unlocked_levels())return;
+    const auto path=campaign_profile_file(".extended-progress");
+    if(path.empty())return;
+    const auto record="1 "+std::to_string(count+1)+"\n";
+    try{
+        savefile::write_atomic(path,{record.begin(),record.end()});
+        ssne::log_message("[extended-campaign] unlocked "+std::string(stage[1].level));
+    }catch(const std::exception& e){ssne::log_message("[extended-campaign] progress save failed: "+std::string(e.what()));}
+}
+}
+
+unsigned extended_campaign_unlocked_levels(){
+    const auto path=campaign_profile_file(".extended-progress");
+    if(path.empty())return 1;
+    std::ifstream saved(path);
+    unsigned version=0,count=0;
+    return (saved>>version>>count) && version==1 && count>=1 && count<=extended_campaign.size()?count:1;
+}
+
+void install_extended_campaign(){
+    if(original_world_link)return;
+    const auto link=ssne_find_func(world_link_event);
+    const auto difficulty=ssne_find_func(difficulty_confirm);
+    if(!link || !difficulty || mem_read32(world_link_event)!=0x9421FFE0u)
+        throw std::runtime_error("Extended campaign requires the original PAL WorldLink");
+    ssne::native_party_set_extra_spawn_anchors(campaign_start_anchors);
+    for(auto [address,handler,previous]:{
+        std::tuple<uint32_t,PPCFunc,PPCFunc*>{world_link_event,campaign_world_link,&original_world_link},
+        std::tuple<uint32_t,PPCFunc,PPCFunc*>{difficulty_confirm,campaign_difficulty_confirm,&original_difficulty_confirm}}){
+        const auto installed=*ssne_hook_slot(address);
+        *previous=installed?installed:ssne_find_func(address)->func;
+        ssne_install_hook(address,handler);
+    }
+}
+void select_extended_solo_campaign(bool extended){solo_selection=extended;}
+void cancel_extended_solo_selection(){solo_selection.reset();}
+void update_extended_coop_campaign(const Properties& setup){
+    const auto mode=setup.find(extended_campaign_property);
+    coop_extended=mode!=setup.end() && mode->second==Property(int64_t(1));
+}
+
 std::optional<std::string> native_active_level() {
     if(mem_read32(0x80000000u)!=0x47334250u)return std::nullopt;
     const auto level=mem_read32(0x802DACC0);

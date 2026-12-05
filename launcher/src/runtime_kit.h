@@ -14,6 +14,7 @@ struct RuntimeKit {
     std::string project_dir,kit_dir,data_dir;
     std::string descriptor_sha256,sidecar_sha256,fingerprint;
     std::string ps2_content_sha256;   // PAL add-on recipe, when available in this kit
+    std::string ps2_iso_path;
     bool include_ps2_content=true;
     std::string recipe,recipe_sha256,symbols,symbols_sha256;
     std::string compiler,compiler_sha256,recompiler,recompiler_sha256,dol_sha256;

@@ -1,3 +1,9 @@
+SSNE-RECOOP-Native 1.2.8.6 (Windows x64, multiplayer build 269, protocol 72)
+
+  - Added the Extended campaign with ten Lost Levels integrated into the 42-level route. Each completed stage unlocks the following one for that profile.
+  - The launcher imports 15 optional multiplayer maps and six player skins from the player's supported PS2 PAL ISO.
+  - The level selection uses localized Extended chapter names and a brighter highlight on the Extended switch.
+
 SSNE-RECOOP-Native 1.2.8.5 (Windows x64, multiplayer build 268, protocol 72)
 
   - Profile-optimized runtime and faster processing of common world geometry.
@@ -343,3 +349,4 @@ CHANGED KEYS
   Shift+F1 ...... info bar: full / frame rate only / hidden
   Keyboard: Space = jump (L), F = A (use / select), right mouse = jump, mouse wheel = switch weapons.
   Gamepad: Xbox layout by default (see above).
+

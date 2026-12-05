@@ -690,6 +690,7 @@ bool native_command_ground_motion(PPCContext& context,const std::array<float,3>&
     return command_ground_motion(context,from,desired,radius,dt,walking,state,result,error,peers);
 }
 namespace {
+NativeExtraSpawnAnchors extra_spawn_anchors=nullptr;
 bool spawn_actor_overlap(PPCContext& context,uint32_t actor,const std::array<float,3>& point,float radius,bool& occupied,std::string& error) {
     occupied=false;
     // Include constructors currently placing a player before the original
@@ -781,9 +782,32 @@ bool choose_coop_spawn(PPCContext& context,uint32_t actor,const std::array<float
         chosen=candidate;
         log_message("[coop-spawn-placement] slot="+std::to_string(mem_read32(actor+0x17C))+" rejected="+std::to_string(rejected)+" x="+std::to_string(chosen[0])+" y="+std::to_string(chosen[1])+" z="+std::to_string(chosen[2])+" radius="+std::to_string(*radius));return true;
     }
+    if(extra_spawn_anchors)for(auto candidate:extra_spawn_anchors()){
+        from=candidate;from[1]+=2.f;
+        to=candidate;to[1]-=4.f;
+        std::optional<NativeSegmentHit> floor;
+        if(!native_world_segment(context,from,to,floor,error))return false;
+        if(!floor || floor->normal[1]<.7f || (floor->source_kind!=0 && floor->source_kind!=4))continue;
+        candidate[1]=floor->position[1]+*radius/floor->normal[1]+.025f;
+        auto above=candidate;above[1]+=.25f;
+        auto below=candidate;below[1]-=.025f;
+        NativeSphereResult volume;
+        if(!native_world_sphere(context,above,below,*radius,volume,error))return false;
+        float difference=0;
+        for(unsigned i=0;i<3;++i){const float d=volume.position[i]-candidate[i];difference+=d*d;}
+        if(difference>.065f*.065f)continue;
+        bool occupied=false;
+        if(!spawn_actor_overlap(context,actor,candidate,*radius,occupied,error))return false;
+        if(occupied)continue;
+        chosen=candidate;
+        log_message("[coop-spawn-extra-anchor] slot="+std::to_string(mem_read32(actor+0x17C))+
+                    " x="+std::to_string(chosen[0])+" y="+std::to_string(chosen[1])+" z="+std::to_string(chosen[2]));
+        return true;
+    }
     error="No free supported native spawn location near the original anchor";return false;
 }
 }
+void native_party_set_extra_spawn_anchors(NativeExtraSpawnAnchors anchors){extra_spawn_anchors=anchors;}
 void native_party_restore_test_collider_at_exit(uint32_t original) {
     if(getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_COOP_TEST_BLOCK_SPAWN")){ensure_pending_observer();test_collider_exit_restore=original;}
 }

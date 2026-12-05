@@ -2,6 +2,7 @@
 #include "ssne/ppc_context.h"
 #include <memory>
 #include <string>
+#include <string_view>
 namespace gc::custom {struct Level;}
 namespace ssne {struct CustomCrosshairImage;}
 
@@ -16,6 +17,11 @@ void custom_level_menu_frame(PPCContext&);
 bool custom_level_menu_available(PPCContext&);
 bool custom_level_menu_has_user_levels(PPCContext&);
 bool custom_level_menu_active();
+bool extended_level_menu_available(PPCContext&);
+bool extended_level_menu_active();
+bool extended_level_menu_accepting();
+void extended_level_menu_toggle(PPCContext&,uint32_t gui);
+uint32_t native_campaign_level_name(std::string_view level);
 uint32_t custom_level_menu_gui();
 void custom_level_menu_toggle(PPCContext&,uint32_t gui);
 void custom_level_menu_forget_gui(PPCContext&,uint32_t gui);

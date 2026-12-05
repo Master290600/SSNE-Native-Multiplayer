@@ -632,6 +632,7 @@ bool GameBuilder::build_native(const BuildKit& kit,const std::string& data,const
             native_write(import_log,"");
             std::vector<std::string> args={S(ps2/"runtime/python.exe"),"-I","-B","-u",S(ps2/"import_ps2.py"),"--game",native.project_dir};
             if(!native.include_ps2_content)args.push_back("--remove");
+            else {args.push_back("--ps2-iso");args.push_back(native.ps2_iso_path);}
             if (!run(args,native.project_dir,S(import_log),cancel,error)) {
                 if (cancel) throw std::runtime_error("cancelled");
                 std::ifstream messages(import_log);

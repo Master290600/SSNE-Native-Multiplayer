@@ -4,6 +4,7 @@
 #include <vector>
 #include <array>
 #include <optional>
+#include <span>
 #include <string>
 #include <functional>
 namespace ssne {
@@ -15,6 +16,10 @@ bool native_world_segment(PPCContext&,const std::array<float,3>& from,const std:
 struct NativeSphereResult {std::array<float,3> position{};std::vector<NativeSegmentHit> contacts;};
 bool native_world_sphere(PPCContext&,const std::array<float,3>& from,const std::array<float,3>& to,float radius,NativeSphereResult&,std::string& error);
 std::optional<float> native_player_collision_radius(uint32_t actor);
+// Additional placements in a level's original start area, after its primary
+// spawn search fails. The runtime still checks native support and occupancy.
+using NativeExtraSpawnAnchors=std::span<const std::array<float,3>>(*)();
+void native_party_set_extra_spawn_anchors(NativeExtraSpawnAnchors);
 bool native_party_prepare_spawn(PPCContext&,uint32_t actor,unsigned request);
 void native_party_spawn_completed(uint32_t actor);
 uint64_t native_party_spawn_revision(uint32_t actor);

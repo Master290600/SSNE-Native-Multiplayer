@@ -17,6 +17,11 @@ inline Properties native_game_setup_fields(const Properties& fields){
 // Queue the native game scene after validating/applying the host's level/rules.
 // Only the guest thread at a frame safe point may call this.
 std::optional<std::string> native_active_level();
+void install_extended_campaign();
+unsigned extended_campaign_unlocked_levels();
+void select_extended_solo_campaign(bool extended);
+void cancel_extended_solo_selection();
+void update_extended_coop_campaign(const Properties&);
 bool activate_native_world_link(PPCContext&,uint32_t object,std::string& target,std::string& error,bool terminal=false);
 // Test/debug activation of an existing original scripted camera entity.
 // Uses the original event handler; does not synthesize camera flags or scripts.

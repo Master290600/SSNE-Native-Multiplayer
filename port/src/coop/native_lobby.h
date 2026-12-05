@@ -12,6 +12,7 @@ inline ControlInput native_lobby_choice(const ssne::PadState& pad){
     return result;
 }
 bool native_lobby_visible();
+bool native_lobby_online();
 bool native_lobby_survival();
 void set_native_lobby_survival(bool);
 // Guest-thread ownership of independent roster GUIs: -2 main, -1 unknown.
