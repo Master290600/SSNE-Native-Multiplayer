@@ -65,7 +65,7 @@ size; **14** means 14/32 of that size, rather than 14 fixed screen pixels.
 ## What you need
 
 - **Your own disc image** of *Serious Sam: Next Encounter* for GameCube, dumped from a disc you own:
-  USA (`G3BE9G`, Rev 1) or Europe/PAL (`G3BP9G`; English, French or German).
+Europe/PAL (`G3BP9G`; English, French or German).
   Formats: `.iso`, `.gcm`, or Dolphin's `.rvz`, `.wia`, `.gcz`, `.ciso` (no conversion needed).
   Do not ask for, share or download disc images.
 - **Linux** (64-bit x86, X11 or Wayland) or **Windows** 7 SP1 / 8.1 / 10 / 11 (64-bit).
