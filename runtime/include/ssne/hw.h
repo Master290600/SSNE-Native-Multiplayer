@@ -12,6 +12,7 @@ namespace ssne {
 bool disc_open(const std::string& data_dir, std::string& error);
 bool disc_open(const std::string& data_dir, std::vector<uint8_t>& fst, std::string& error);
 void disc_set_model_patch(const std::string& path);
+bool disc_hd_models_mounted();
 bool disc_read(uint64_t offset, uint8_t* dst, uint32_t len);
 // Add immutable data beyond all existing virtual extents. Existing file
 // offsets and outstanding DVDFileInfo reads retain their original contents.

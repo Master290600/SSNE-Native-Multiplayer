@@ -6,8 +6,9 @@
 
 Use Easy Setup with your own European GameCube disc image (G3BP9G, revision 0).
 The Windows build also accepts the optional European PS2 ISO (SLES-52450).
-The optional PAL HD download runs only when enabled in Easy Setup or in the standalone launcher.
-After installation, **F12 > HD** controls HD textures, weapons and hands.
+Enable the optional PAL HD download in Easy Setup or in the standalone launcher.
+Compatible updates share one HD download. After installation, **F12 > HD** controls HD
+textures, weapons and hands.
 Restart the game after changing the models. Managed settings and saves live in `recompdata`.
 
 Unofficial Windows native port of **Serious Sam: Next Encounter** with integrated

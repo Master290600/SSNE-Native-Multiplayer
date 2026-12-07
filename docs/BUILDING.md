@@ -97,6 +97,18 @@ For a complete distribution base, use the Windows x64 asset from the [1.2.8.4-be
 
 For a new integrated Windows release with the F12 Vulkan renderer, stage the rebuilt multiplayer kit and run `python tools/stage_vulkan.py <mesa-archive> <distribution-stage> --release-manifest` before assembling the ZIP. Use the MSVC archive from the [pinned Mesa Windows release](https://github.com/pal1000/mesa-dist-win/releases/tag/26.3.0). Extraction requires Windows tar or bsdtar on Linux. The script verifies the archive and registers both driver DLLs and their notices. Include every file in the new runtime descriptor. Kits that link the separate `imgui_sdl_gl.cpp.obj` must place it before `libimgui.a` in the link arguments.
 
+## Shared PAL HD pack
+
+The optional HD download uses `SSNE_HD_PACK_TAG` instead of the game version.
+It fetches `SSNE-HD-PAL-manifest.json` and the ZIPs named in that manifest from
+one GitHub release. The existing pack is hosted on the [v1.2.8.7 release](https://github.com/Master290600/SSNE-Native-Multiplayer/releases/tag/v1.2.8.7).
+
+For a compatible game update, keep the same HD tag and upload the base game
+package and its checksums to the new game release. For a new HD edition,
+publish its manifest and ZIPs together under a fresh tag and update
+`SSNE_HD_PACK_TAG` for the launchers that should offer that edition. Keep the
+earlier HD assets available for launchers that use their tag.
+
 ## Public fork release identity
 
 The Windows launcher uses version 1.2.8.4-beta.1 and the update feed for Master290600/SSNE-Native-Multiplayer. A developer fork can set `-DSSNE_UPDATE_REPOSITORY=owner/repository` at configuration time. The public CI exercises synthetic discs and component tests. A full local game build uses the supported PAL disc image.

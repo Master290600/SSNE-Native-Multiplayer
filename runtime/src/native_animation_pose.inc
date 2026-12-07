@@ -17,6 +17,39 @@ struct Frame {
         cr_put(c,mem_read32(sp+0x7C),0x08);c.lr=mem_read32(sp+0xC4);c.r[1]=sp+0xC0;
     }
 };
+
+uint32_t hd_uzi_rest_indices(uint32_t object, uint32_t animation, uint32_t frame, uint32_t indices) {
+    // Both PAL Uzi fire clips can hold their final key until the next action.
+    // Those authored endpoints leave the HD index finger curled. Use the
+    // equipped pose as the endpoint and let the existing key blend reach it.
+    if (!indices || !((animation == 1 && frame == 2) || (animation == 4 && frame == 10)))
+        return indices;
+
+    using native_render_paths::range;
+    constexpr unsigned bone_count = 14;
+    if (mem_read32(object + 0x7C) != bone_count) return indices;
+    const auto model = mem_read32(mem_read32(object + 12) + 12);
+    if (!range(model, 0x48) || mem_read32(model + 0x18) != 1) return indices;
+    const auto vertices = mem_read32(model + 0x1C);
+    const auto first_bone = mem_read32(model + 0x30);
+    if (!range(vertices, 16) || !range(first_bone, 8)) return indices;
+    const auto count = mem_read32(vertices + 8);
+    if (count != 3426 && count != 1444) return indices; // Arsenal and Hands archives
+    const auto bone_name = mem_read32(first_bone + 4);
+    if (!range(bone_name, sizeof("R_Gun")) ||
+        std::memcmp(host_ptr(bone_name), "R_Gun", sizeof("R_Gun")) != 0) return indices;
+
+    const auto rest = mem_read32(model + 0x34);
+    if (!range(rest, 20) || mem_read32(rest + 12) != 2) return indices;
+    const auto rest_name = mem_read32(rest + 4);
+    const auto keys = mem_read32(rest + 16);
+    if (!range(rest_name, sizeof("static1")) ||
+        std::memcmp(host_ptr(rest_name), "static1", sizeof("static1")) != 0 ||
+        !range(keys, 4)) return indices;
+    const auto rest_indices = mem_read32(keys);
+    return range(rest_indices, bone_count * 2) ? rest_indices : indices;
+}
+
 void body(PPCContext& c){
     using namespace native_render_paths;
     Frame frame(c);const auto object=c.r[3];c.r[31]=object;
@@ -86,11 +119,13 @@ void body(PPCContext& c){
     uint32_t stream_b=0,stream_a=0;
     if(packed){
         if(mem_read32(object+0x40)!=~0u){
-            const auto indices=invoke<0x80128C50>(c,0x80129294,{object,mem_read32(object+0x40),mem_read32(object+0x44)});
+            const auto animation=mem_read32(object+0x40),frame=mem_read32(object+0x44);
+            const auto indices=hd_uzi_rest_indices(object,animation,frame,invoke<0x80128C50>(c,0x80129294,{object,animation,frame}));
             if(indices){stream_b=0x802907F0;if(int32_t(mem_read32(object+0x7C))>0)decode(indices,0x8028EFF0,stream_b,0x801292EC);}
         }
         if(mem_read32(object+0x38)!=~0u){
-            const auto indices=invoke<0x80128C50>(c,0x80129448,{object,mem_read32(object+0x38),mem_read32(object+0x3C)});
+            const auto animation=mem_read32(object+0x38),frame=mem_read32(object+0x3C);
+            const auto indices=hd_uzi_rest_indices(object,animation,frame,invoke<0x80128C50>(c,0x80129448,{object,animation,frame}));
             if(indices){stream_a=0x802908F0;if(int32_t(mem_read32(object+0x7C))>0)decode(indices,0x8028FBF0,stream_a,0x801294A0);}
         }
     }else{

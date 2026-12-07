@@ -1,4 +1,4 @@
-SSNE-RECOOP-Native 1.2.8.4 · Multiplayer-Build 267 · Windows x64
+SSNE-RECOOP-Native 1.2.8.8 · Multiplayer-Build 269 · Windows x64
 
 Spiel installieren
 
@@ -15,11 +15,17 @@ Die Windows-PAL-Fassung verwendet standardmäßig OpenGL. Öffne im Spiel mit F1
 
 Eine vorhandene Installation aktualisieren
 
-Schließe das Spiel und öffne den Launcher. Bestätige das angebotene Update auf 1.2.8.4. Der Launcher startet dabei neu. Wähle „Update Game“, falls der Launcher anschließend zum Neubau auffordert. Dieser Build verwendet Multiplayer-Protokoll 72. Aktualisiere alle Teilnehmer einer Online-Runde auf dieselbe Version.
+Schließe das Spiel und öffne den Launcher. Bestätige das angebotene Update auf 1.2.8.8. Der Launcher startet dabei neu. Wähle „Update Game“, falls der Launcher anschließend zum Neubau auffordert. In RecompLauncher kannst du Easy Setup erneut starten. Deine Spielstände und Einstellungen bleiben dabei erhalten. Dieser Build verwendet Multiplayer-Protokoll 72. Aktualisiere alle Teilnehmer einer Online-Runde auf dieselbe Version.
 
-Offizielle Mehrspieler-Inhalte der PS2-Fassung
+Extended-Kampagne
 
-Mit dem standardmäßig gesetzten Häkchen „Include PS2 maps and skins“ richtet „Build Game“ die 15 zusätzlichen Karten, ihre Vorschaubilder, sechs Skins und das Online-Symbol ein. Für eine Installation nur mit GameCube-Inhalten entferne das Häkchen vor dem Build. Du kannst die Auswahl später mit „Update Game“ ändern. Alle Teilnehmer einer gemeinsamen Online-Runde benötigen dieselbe Spielversion und dieselbe PS2-Einstellung.
+Die Levelauswahl bietet die Kategorie Extended mit zehn Lost Levels. Pro Profil schaltet jeder Abschluss das nächste Level frei.
+
+Optionale PS2-Karten und Skins
+
+Wähle im Launcher **Select PS2 PAL ISO** und öffne deine eigene PAL-ISO von Serious Sam: Next Encounter (SLES-52450). Mit **Build Game** oder **Update Game** konvertiert der Launcher 15 Mehrspieler-Karten, sechs Spieler-Skins und die zugehörigen Menügrafiken direkt aus deiner ISO auf deinem PC.
+
+Für eine Installation mit GameCube-Inhalten entferne den Haken bei **Include PS2 maps and skins** und wähle erneut **Build Game** beziehungsweise **Update Game**. Der Launcher stellt die gesicherten GameCube-Dateien wieder her. Verwende im Koop dieselbe Spielversion und dieselbe PS2-Einstellung.
 
 Map Editor – Alpha
 
@@ -28,3 +34,11 @@ Den Karteneditor öffnest du im Launcher über „Map Editor“. Die Anleitung f
 Bekannte Probleme
 
 Bei den Bots und im Spielmodus Survival können derzeit noch Fehler auftreten.
+
+RecompLauncher and optional PAL HD pack
+
+Use Easy Setup with your own PAL GameCube disc image. The PS2 ISO and PAL HD pack are optional.
+To install HD in RecompLauncher, enable the PAL HD download under the Easy Setup options.
+The standalone launcher offers the same optional download. The launcher downloads the shared PAL HD pack from the v1.2.8.7 release.
+An existing PAL HD installation can be reused. Use F12 > HD to select
+HD textures, HD weapons and HD hands. Model changes apply after restarting the game.

@@ -1,10 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
 project(SSNERecomp LANGUAGES C CXX)
-set(SSNE_VERSION "1.2.8.7")  # release version (the launcher's self-update compares it with the latest GitHub release)
+set(SSNE_VERSION "1.2.8.8")  # release version (the launcher's self-update compares it with the latest GitHub release)
 
 set(SSNE_UPDATE_REPOSITORY "Master290600/SSNE-Native-Multiplayer" CACHE STRING "GitHub owner/repository for launcher releases")
 if(NOT SSNE_UPDATE_REPOSITORY MATCHES "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
   message(FATAL_ERROR "SSNE_UPDATE_REPOSITORY must be a GitHub owner/repository")
+endif()
+
+set(SSNE_HD_PACK_TAG "v1.2.8.7" CACHE STRING "GitHub release tag containing the shared PAL HD pack")
+if(NOT SSNE_HD_PACK_TAG MATCHES "^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+  message(FATAL_ERROR "SSNE_HD_PACK_TAG must be a GitHub tag without slashes")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -192,7 +197,11 @@ if(SSNE_BUILD_LAUNCHER)
     target_sources(ssne-launcher PRIVATE ${EMBED_DIR}/${sym}.h)
   endforeach()
   target_include_directories(ssne-launcher PRIVATE ${EMBED_DIR})
-  target_compile_definitions(ssne-launcher PRIVATE IMGUI_DEFINE_MATH_OPERATORS SSNE_VERSION="${SSNE_VERSION}" SSNE_UPDATE_REPOSITORY="${SSNE_UPDATE_REPOSITORY}")
+  target_compile_definitions(ssne-launcher PRIVATE
+    IMGUI_DEFINE_MATH_OPERATORS
+    SSNE_VERSION="${SSNE_VERSION}"
+    SSNE_UPDATE_REPOSITORY="${SSNE_UPDATE_REPOSITORY}"
+    SSNE_HD_PACK_TAG="${SSNE_HD_PACK_TAG}")
   set_target_properties(ssne-launcher PROPERTIES OUTPUT_NAME "SSNE-RECOOP-Native")
   if(WIN32)
     enable_language(RC)

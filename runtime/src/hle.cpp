@@ -633,6 +633,7 @@ void weapon_keys(PPCContext& ctx, uint32_t player, int port) {
 
 uint32_t g_port_player[4] = {};  // the player each controller port played in its last update (cheats)
 int64_t g_port_player_ms[4] = {};
+std::atomic<uint8_t> g_view_rocket_ammo_mode{0};
 
 struct NativeJumpFrame {
     uint32_t actor=0,bank=0,action=0,mode=0,saved_pressed=0;
@@ -1821,11 +1822,40 @@ void hle_authoritative_proxy_draw(PPCContext& ctx){
     detail::HeldPistolWinding::Scope pistol_scope(g_held_pistol_winding,&ctx,ctx.r[1],binding.value_or(detail::HeldPistolBinding{}));
     ssne_call_original(ctx,0x8013D4D0u,g_authoritative_proxy_draw_original);
 }
+uint8_t hd_rocket_ammo_mode_for_view(unsigned view) {
+    if (!disc_hd_models_mounted()) return 0;
+    uint32_t actor=0;
+    if (g_netplay_active) {
+        const auto slot=unsigned(g_netplay_local_player.load());
+        if (slot<native_party_capacity()) actor=mem_read32(native_party_registry()+slot*4);
+    } else {
+        const auto slot=view<4?view:view>=6 && view<10?view-6:unsigned(g_kbm_port.load());
+        if (slot<4) actor=g_port_player[slot];
+    }
+    if (!held_pistol_readable(actor,0x790) || mem_read32(actor+0x5DC)!=6) return 0;
+    const auto launcher=mem_read32(actor+0x4BC+6*24);
+    if (!held_pistol_readable(launcher,0x228) || mem_read32(launcher+0x1D4)!=actor) return 0;
+    const auto mode=mem_read32(launcher+0x1E0);
+    return mode<3?uint8_t(mode):0;
+}
+
 void hle_authoritative_viewport(PPCContext& ctx) {
     const bool asynchronous=async_native_view_scopes();
-    if(!asynchronous)gx_sync();
+    const auto previous_mode=g_view_rocket_ammo_mode.load(std::memory_order_relaxed);
+    const auto rocket_mode=hd_rocket_ammo_mode_for_view(ctx.r[4]);
+    const bool drain=!asynchronous && ((g_netplay_active && g_authoritative_gameplay) || previous_mode!=rocket_mode);
+    if(drain)gx_sync();
+    g_view_rocket_ammo_mode.store(rocket_mode,std::memory_order_relaxed);
     mark_native_decode_context(4);
-    struct GxScopeDrain {bool asynchronous;~GxScopeDrain(){if(!asynchronous)gx_sync();mark_native_decode_context(5);}} gx_scope_drain{asynchronous};
+    struct GxScopeDrain {
+        bool drain;
+        uint8_t previous_mode;
+        ~GxScopeDrain(){
+            if(drain)gx_sync();
+            g_view_rocket_ammo_mode.store(previous_mode,std::memory_order_relaxed);
+            mark_native_decode_context(5);
+        }
+    } gx_scope_drain{drain,previous_mode};
     ssne::perf::detail::Scope perf_detail(ssne::perf::detail::Viewport);
     CoopHookTimer timer("viewport_"+std::to_string(ctx.r[4]));
     if(g_netplay_render_engine && getenv("SSNE_COOP_RENDER_TRACE")) {
@@ -2980,7 +3010,12 @@ bool live_netplay_render_discard() {
 bool netplay_render_world_camera(){return g_netplay_render_engine && int32_t(mem_read32(g_netplay_render_sda-0x6D94))==g_netplay_local_player.load();}
 void gx_mark_native_view_context(uint32_t return_address){mark_native_decode_context(return_address==0x801176D8u?9:10);}
 GxDecodeContext capture_gx_decode_context(){
-    return {live_netplay_render_discard(),live_netplay_render_local(),live_netplay_render_ui(),live_netplay_render_gui_camera(),mem_read32(game_address(0x802DB0E0u))==3};
+    return {live_netplay_render_discard(),live_netplay_render_local(),live_netplay_render_ui(),live_netplay_render_gui_camera(),
+            mem_read32(game_address(0x802DB0E0u))==3,g_view_rocket_ammo_mode.load(std::memory_order_relaxed)};
+}
+uint8_t gx_rocket_ammo_mode(){
+    if(const auto* context=gx_decode_context_override())return context->rocket_ammo_mode;
+    return g_view_rocket_ammo_mode.load(std::memory_order_relaxed);
 }
 bool netplay_render_local(){if(const auto* c=gx_decode_context_override()){if(verify_gx_decode_context())verify_gx_decode_value(c->local,live_netplay_render_local(),1);return c->local;}return live_netplay_render_local();}
 bool netplay_render_ui(){if(const auto* c=gx_decode_context_override()){if(verify_gx_decode_context())verify_gx_decode_value(c->ui,live_netplay_render_ui(),2);return c->ui;}return live_netplay_render_ui();}
@@ -3374,6 +3409,13 @@ void install_sdk_hooks() {
         install_cheats();
         install_savestates();
         install_mod_hooks();
+        if(disc_hd_models_mounted() && !(g_netplay_active && g_authoritative_gameplay)){
+            const auto* viewport=ssne_find_func(0x801179BCu);
+            if(viewport && mem_read32(viewport->address)==0x9421FF80u){
+                g_authoritative_viewport_original=viewport->func;
+                ssne_install_hook(viewport->address,hle_authoritative_viewport);
+            }
+        }
         install_replica_simulation_hooks();
         native_skinning::install();
         native_render_paths::install();

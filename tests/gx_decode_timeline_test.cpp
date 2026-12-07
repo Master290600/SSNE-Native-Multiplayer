@@ -36,7 +36,17 @@ int main(){try{
     require(tagged.find(11)->debug.serial==1&&tagged.find(11)->marker_offset==10&&tagged.find(15)->debug.serial==2&&tagged.find(15)->marker_offset==12,"Repeated compaction relabeled marker origin");
     GxDecodeOffsetClock clock;clock.restore(0x100000005ull,7);
     require(clock.logical(0x100000005ull)==7&&clock.logical(0x100000009ull)==11,"Loaded prefix offset clock incorrect");
-    for(unsigned bits=0;bits<128;++bits){GxDecodeChoice value;const bool valid=bits==0||(bits>=32&&bits<64);require(gx_decode_choice_from_bits(bits,value)==valid,"Context bit validation incorrect");if(valid)require(gx_decode_choice_bits(value)==bits,"Context bit roundtrip changed flags");}
+    for(unsigned bits=0;bits<512;++bits){
+        GxDecodeChoice value;
+        const bool valid=bits==0||((bits&32)&&bits<192);
+        require(gx_decode_choice_from_bits(bits,value)==valid,"Context bit validation incorrect");
+        if(valid)require(gx_decode_choice_bits(value)==bits,"Context bit roundtrip changed flags");
+    }
+    GxDecodeTimeline ammo;
+    require(ammo.append({10,choice(96)})&&ammo.append({12,choice(160)}),"Rocket ammo scope was lost");
+    ammo.compact_pending(10,12);
+    require(ammo.at(10).context.rocket_ammo_mode==1&&ammo.at(12).context.rocket_ammo_mode==2,
+            "A later ammo switch changed the preceding draw");
     require(!valid_gx_decode_pending_state({},5),"Empty state accepted");
     require(!valid_gx_decode_pending_state({{1,a}},5),"Nonzero prefix accepted");
     require(!valid_gx_decode_pending_state({{0,a},{4,b}},5),"Interior marker accepted");

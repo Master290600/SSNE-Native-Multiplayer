@@ -22,6 +22,7 @@
 #include <unordered_set>
 
 #include "gx_gpu_frame.h"
+#include "ssne/gx_decode_context.h"
 #include "loading_canvas_aspect.h"
 #include "gx_internal.h"
 #include "gx_movie.h"
@@ -408,8 +409,9 @@ float refresh_state(std::size_t count, Read position) {
     const float canvas_factor = draw_canvas_factor(loading_canvas_factor(), !perspective, R->saw_art_backdrop, count, position);
     const bool canvas_fitted = canvas_factor > 1.f;
     const bool netricsa = !perspective && netricsa_canvas();
+    const auto texture_flags=uint8_t((netricsa?1u:0u)|(perspective && !ui?gx_rocket_ammo_mode()<<1:0u));
     if (R->state.perspective != perspective || R->state.local_ui != ui ||
-        R->state.canvas_fitted != canvas_fitted || R->state.netricsa != netricsa)
+        R->state.canvas_fitted != canvas_fitted || R->state.texture_flags != texture_flags)
         g_cfg_dirty = true;
     GpuState& st = R->state;
     if (g_cfg_dirty) {
@@ -419,7 +421,7 @@ float refresh_state(std::size_t count, Read position) {
         st.perspective = perspective;
         st.local_ui = ui;
         st.canvas_fitted = canvas_fitted;
-        st.netricsa = netricsa;
+        st.texture_flags = texture_flags;
         g_cfg_dirty = false;
         R->state_index = ~0u;
     }
@@ -431,7 +433,7 @@ float refresh_state(std::size_t count, Read position) {
         fresh.perspective = perspective;
         fresh.local_ui = ui;
         fresh.canvas_fitted = canvas_fitted;
-        fresh.netricsa = netricsa;
+        fresh.texture_flags = texture_flags;
         build_cfg(fresh.cfg);
         for (int i = 0; i < 6; i++) fresh.vp[i] = xfr_f(0x1A + i);
         fresh.cull = (g.bp[0x00] >> 14) & 3;

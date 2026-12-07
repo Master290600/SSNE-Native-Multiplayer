@@ -51,6 +51,29 @@ bool is_hd_colt_hands(const PPCContext& c) {
     return true;
 }
 
+bool has_hd_shotgun_shells(uint32_t model) {
+    const auto positions=mem_read32(model+0x1C);
+    if (!ram(positions,16)) return false;
+    const auto count=mem_read32(positions+8);
+    if (count!=5377 && count!=4446) return false; // HD arsenal and weapons-only layouts
+    const auto named_bone=[](uint32_t bone,const char* name,size_t bytes) {
+        if (!ram(bone,0x34)) return false;
+        const auto address=mem_read32(bone+4);
+        return address>=0x80000000u && uint64_t(address)+bytes<=guest_ram_end() &&
+            std::memcmp(host_ptr(address),name,bytes)==0;
+    };
+    auto bone=mem_read32(model+0x30);
+    for (const char* name : {"Cartridge_02", "Cartridge_01"}) {
+        if (!named_bone(bone,name,sizeof("Cartridge_01")) || mem_read32(bone+12)!=136) return false;
+        bone=mem_read32(bone);
+    }
+    for(unsigned i=2;i<13;++i) {
+        if (!ram(bone,0x34)) return false;
+        bone=mem_read32(bone);
+    }
+    return named_bone(bone,"Barrel",sizeof("Barrel")) && mem_read32(bone+8)==13;
+}
+
 // Validate before the first write. Exotic overlapping buffers, non-F32 GQRs,
 // zero-count groups and out-of-range indices retain the translated path.
 bool supported(PPCContext& c) {
@@ -96,8 +119,81 @@ Vec normal(const Matrix& m,const Vec& v,bool single) {
     if(single){Vec out;for(unsigned row=0;row<3;++row){const auto k=row*4;out[row]=madd(m[k+2],v[2],add(mul(m[k],v[0]),mul(m[k+1],v[1])));}return out;}
     return {madd(m[2],v[2],madd(m[1],v[1],mul(m[0],v[0]))),madd(m[6],v[2],madd(m[5],v[1],mul(m[4],v[0]))),add(madd(m[10],v[2],mul(m[8],v[0])),mul(m[9],v[1]))};
 }
-void transform(PPCContext& c,uint32_t matrix,uint32_t input,uint32_t output,uint32_t count,bool normals) {
-    Matrix m;for(unsigned k=0;k<12;++k)m[k]=read(matrix+k*4);
+Matrix skin_matrix(uint32_t address) {
+    Matrix matrix;
+    for (unsigned i=0;i<12;++i) matrix[i]=read(address+i*4);
+    return matrix;
+}
+
+float dot(const Vec& a,const Vec& b) {
+    return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+}
+Vec cross(const Vec& a,const Vec& b) {
+    return {a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};
+}
+Vec unit(Vec v) {
+    const auto length=std::sqrt(dot(v,v));
+    if (length>0.f) for(auto& component:v) component/=length;
+    return v;
+}
+Vec column(const Matrix& matrix,unsigned i) {
+    return {matrix[i],matrix[i+4],matrix[i+8]};
+}
+float smooth_fraction(float start,float end,float value) {
+    const auto fraction=std::clamp((value-start)/(end-start),0.f,1.f);
+    return fraction*fraction*(3.f-2.f*fraction);
+}
+
+Matrix fit_shell_to_chamber(const Matrix& shell,const Matrix& barrel,unsigned side) {
+    // Measured on the two HD shells and the openings in the HD barrel mesh.
+    constexpr Vec rims[]={{-.08456f,-.68902f,1.13318f},{.05275f,-.68949f,1.13155f}};
+    constexpr Vec mouths[]={{.24747f,-.88417f,1.11048f},{.28818f,-.88417f,1.11048f}};
+    const auto rim=point(shell,rims[side],false,false);
+    const auto mouth=point(barrel,mouths[side],false,false);
+    const auto forward=unit(column(barrel,2)),right=unit(column(barrel,0));
+    const auto up=cross(forward,right);
+    const Vec delta={rim[0]-mouth[0],rim[1]-mouth[1],rim[2]-mouth[2]};
+    const auto depth=dot(delta,forward);
+    const auto x=dot(delta,right),y=dot(delta,up);
+    const auto distance=std::sqrt(x*x+y*y);
+    const auto near=smooth_fraction(-.155f,-.125f,depth)*(1.f-smooth_fraction(.055f,.075f,distance));
+    if (near==0.f) return shell;
+
+    // Straighten and center behind the breech, then slide the cylindrical
+    // body in. The wider brass rim stops just outside the opening.
+    constexpr float rim_clearance=-.0018f;
+    // Once inserted, the original shell track drifts sideways as the breech
+    // closes. Keep the rim seated in barrel space through that part of the clip.
+    const auto settled=smooth_fraction(-.022f,-.016f,depth)*
+        (1.f-smooth_fraction(.019f,.024f,distance));
+    const auto aligned=std::lerp(near*(1.f-smooth_fraction(.024f,.055f,distance)),1.f,settled);
+    const auto insertion=1.f-smooth_fraction(.012f,.024f,distance);
+    const auto approach=std::min(depth,-.112f);
+    const auto inserted=std::min(depth+.011f,rim_clearance);
+    const auto travel=std::lerp(
+        std::lerp(depth,std::lerp(approach,inserted,insertion),near),rim_clearance,settled);
+    Vec axis=column(shell,2),horizontal=column(shell,0);
+    for(unsigned i=0;i<3;++i) {
+        axis[i]=std::lerp(axis[i],forward[i],aligned);
+        horizontal[i]=std::lerp(horizontal[i],right[i],settled);
+    }
+    axis=unit(axis);
+    const auto projection=dot(horizontal,axis);
+    for(unsigned i=0;i<3;++i) horizontal[i]-=projection*axis[i];
+    horizontal=unit(horizontal);
+    const auto vertical=cross(axis,horizontal);
+
+    Matrix fitted{};
+    for(unsigned i=0;i<3;++i){
+        const auto row=i*4;
+        fitted[row]=horizontal[i];fitted[row+1]=vertical[i];fitted[row+2]=axis[i];
+        fitted[row+3]=mouth[i]+right[i]*(x*(1.f-aligned))+up[i]*(y*(1.f-aligned))+forward[i]*travel
+            -dot({horizontal[i],vertical[i],axis[i]},rims[side]);
+    }
+    return fitted;
+}
+
+void transform(PPCContext& c,const Matrix& m,uint32_t input,uint32_t output,uint32_t count,bool normals) {
     const bool fast=!normals && count>15;const uint32_t step=fast?2:1,groups=(count+step-1)/step;
     std::array<Vec,2> current{},next{};
     auto calculate=[&](unsigned base,auto& target){for(unsigned k=0;k<step && base+k<count;++k){auto v=vector(input+(base+k)*12);target[k]=normals?normal(m,v,count==1):point(m,v,count==1,fast);}};
@@ -123,15 +219,22 @@ void kernel(PPCContext& c) {
     auto clear=[&](uint32_t p,uint32_t bytes){auto call=c;call.r[3]=p;call.r[4]=bytes;ssne_call(call,0x801B54C8);};
     clear(pos,mem_read32(pd+4));if(nd)clear(norm,mem_read32(nd+4));
     const auto scratch=mem_read32(0x802ABAD4u);auto matrix=matrices;
-    for(auto bone=mem_read32(mem_read32(resource+12)+0x30);bone;matrix+=48){
+    const auto model=mem_read32(resource+12);
+    unsigned shells_left=has_hd_shotgun_shells(model)?2u:0u;
+    // The verified HD shotgun skeleton has both cartridges first and Barrel at index 13.
+    const auto barrel=shells_left?skin_matrix(matrices+13*48):Matrix{};
+    for(auto bone=mem_read32(model+0x30);bone;matrix+=48){
         const auto count=mem_read32(bone+12),indices=mem_read32(bone+20),weights=mem_read32(bone+24);
-        transform(c,matrix,mem_read32(bone+16),scratch,count,false);
+        auto transform_matrix=skin_matrix(matrix);
+        const bool fit_shell=shells_left!=0;
+        if(fit_shell) transform_matrix=fit_shell_to_chamber(transform_matrix,barrel,2-shells_left--);
+        transform(c,transform_matrix,mem_read32(bone+16),scratch,count,false);
         for(unsigned i=0;i<count;++i){
             const auto target=pos+mem_read32(indices+i*4)*12;const auto in=vector(scratch+i*12);auto out=vector(target);const auto weight=read(weights+i*4);
             for(unsigned k=0;k<3;++k)out[k]=add(out[k],mul(in[k],weight));vector(target,out);if(i+1<count)poll(c);
         }
         const auto n=nd?mem_read32(bone+40):0;
-        if(n){const auto ni=mem_read32(bone+48);transform(c,matrix,mem_read32(bone+44),scratch,n,true);
+        if(n){const auto ni=mem_read32(bone+48);transform(c,fit_shell?transform_matrix:skin_matrix(matrix),mem_read32(bone+44),scratch,n,true);
             for(unsigned i=0;i<n;++i){auto out=vector(scratch+i*12);normalize(out);vector(norm+mem_read32(ni+i*4)*12,out);if(i+1<n)poll(c);}
         }
         bone=mem_read32(bone);if(bone)poll(c);

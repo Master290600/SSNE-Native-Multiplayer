@@ -491,6 +491,7 @@ struct GlTex {
     bool owns_replacement = false;
     bool checked = false;
     bool menu_background = false;
+    bool rocket_ammo_atlas = false;
     int replacement_max_lod = -1;
 };
 std::unordered_map<uint64_t, GlTex> g_textures;     // decoded RAM textures by Texture::id
@@ -512,6 +513,8 @@ std::atomic<bool> g_hd_level_pending{false};
 std::string g_hd_queued_level;
 std::string g_hd_level;
 std::unordered_map<std::string, HdTexture> g_hd_textures;
+std::array<std::string,3> g_hd_rocket_keys;
+std::array<const HdTexture*,3> g_hd_rocket_variants{};
 GLuint g_hd_netricsa_background = 0;
 int g_hd_netricsa_background_extra_levels = 0;
 bool g_hd_netricsa_background_traced = false;
@@ -597,7 +600,9 @@ void update_hd_pack() {
         texture.replacement_max_lod = -1;
         texture.checked = false;
         texture.menu_background = false;
+        texture.rocket_ammo_atlas = false;
     }
+    g_hd_rocket_variants = {};
     if (!requested) {
         for (const auto& [name, texture] : g_hd_textures) sc_delete_texture(texture.texture);
         g_hd_textures.clear();
@@ -609,6 +614,15 @@ void update_hd_pack() {
     if (pack_changed) {
         g_hd_pack.scan(g_hd_directory);
         g_hd_levels.scan(g_hd_pack);
+        g_hd_rocket_keys = {};
+        std::ifstream variants(g_hd_directory / "rocket-ammo.txt");
+        std::array<std::string,3> keys;
+        std::string extra;
+        if (variants >> keys[0] >> keys[1] >> keys[2] && !(variants >> extra) &&
+            keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2] &&
+            std::all_of(keys.begin(),keys.end(),[](const auto& key){return g_hd_pack.contains(key);})) {
+            g_hd_rocket_keys = std::move(keys);
+        }
     }
     const int scale = hd_upload_scale();
     const bool a114_dependencies = g_hd_level == "alevel11_4" && scale != 1 &&
@@ -616,6 +630,7 @@ void update_hd_pack() {
                     [](const auto& face) { return g_hd_pack.contains(std::string(face.key)); });
     const auto included = [a114_dependencies](const std::string& key) {
         return key == gx::hd::netricsa_background_key || g_hd_levels.includes(g_hd_level, key) ||
+               std::find(g_hd_rocket_keys.begin(),g_hd_rocket_keys.end(),key)!=g_hd_rocket_keys.end() ||
                (a114_dependencies && a114_dependency(key) >= 0);
     };
     for (auto texture = g_hd_textures.begin(); texture != g_hd_textures.end();) {
@@ -665,6 +680,10 @@ void update_hd_pack() {
         g_hd_netricsa_background = alternate->second.texture;
         g_hd_netricsa_background_extra_levels = alternate->second.extra_levels;
     }
+    for (size_t mode=0;mode<g_hd_rocket_keys.size();++mode) {
+        const auto texture=g_hd_textures.find(g_hd_rocket_keys[mode]);
+        if (texture!=g_hd_textures.end()) g_hd_rocket_variants[mode]=&texture->second;
+    }
     if (g_hd_level == "alevel9_4") {
         for (size_t i = 0; i < std::size(a9_sky_face_keys); ++i) {
             const auto face = g_hd_textures.find(a9_sky_face_keys[i]);
@@ -710,7 +729,7 @@ GLuint upload_hd_atlas_with_prompts(const Texture& texture, gx::hd::Image image)
     return 0;
 }
 
-GLuint hd_texture_for(const Texture& texture, GlTex& resident, int& max_lod, bool netricsa) {
+GLuint hd_texture_for(const Texture& texture, GlTex& resident, int& max_lod, const GpuState& state) {
     if (!g_hd_enabled || !texture.pack_candidate) return 0;
     if (!resident.checked) {
         resident.checked = true;
@@ -727,6 +746,7 @@ GLuint hd_texture_for(const Texture& texture, GlTex& resident, int& max_lod, boo
                 key = gx::hd::filename(texture.w, texture.h, texture.rgba);
             }
             resident.menu_background = key == gx::hd::menu_background_key;
+            resident.rocket_ammo_atlas = !g_hd_rocket_keys[0].empty() && key == g_hd_rocket_keys[0];
             if (const auto found = g_hd_textures.find(key);
                 key != gx::hd::netricsa_background_key && found != g_hd_textures.end() &&
                 (!found->second.a114_signed || g_hd_levels.includes(g_hd_level, key))) {
@@ -746,7 +766,7 @@ GLuint hd_texture_for(const Texture& texture, GlTex& resident, int& max_lod, boo
             }
         }
     }
-    if (netricsa && resident.menu_background && g_hd_netricsa_background) {
+    if (state.netricsa() && resident.menu_background && g_hd_netricsa_background) {
         static const bool trace_matches = std::getenv("SSNE_TEST_HIDDEN") &&
             std::getenv("SSNE_HD_TEST_MATCH_LOG");
         if (trace_matches && !g_hd_netricsa_background_traced) {
@@ -755,6 +775,13 @@ GLuint hd_texture_for(const Texture& texture, GlTex& resident, int& max_lod, boo
         }
         max_lod = texture.mips.empty() ? 0 : int(texture.mips.size()) + g_hd_netricsa_background_extra_levels;
         return g_hd_netricsa_background;
+    }
+    const auto rocket_mode=state.rocket_ammo_mode();
+    if (resident.rocket_ammo_atlas && rocket_mode && rocket_mode<g_hd_rocket_variants.size()) {
+        if (const auto* variant=g_hd_rocket_variants[rocket_mode]) {
+            max_lod=texture.mips.empty()?0:int(texture.mips.size())+variant->extra_levels;
+            return variant->texture;
+        }
     }
     max_lod = resident.replacement_max_lod;
     return resident.replacement;
@@ -871,7 +898,7 @@ void preload_weapon_effects() {
     }
 }
 
-GLuint texture_for(const Texture* t, int& max_lod, bool netricsa) {
+GLuint texture_for(const Texture* t, int& max_lod, const GpuState& state) {
     max_lod = -1;
     if (!t || t->w == 0) return g_white;
     if (t->efb_copy >= 0) {
@@ -940,7 +967,7 @@ GLuint texture_for(const Texture* t, int& max_lod, bool netricsa) {
     }
     auto& resident = g_textures[t->id];
     resident.last_used = g_frame_no;
-    if (const auto replacement = hd_texture_for(*t, resident, max_lod, netricsa)) return replacement;
+    if (const auto replacement = hd_texture_for(*t, resident, max_lod, state)) return replacement;
     if (!resident.tex) {
         upload_ram_texture(*t, resident);
         if (trace_weapon_effects() && t->w == t->h && (t->w == 32 || t->w == 128))
@@ -2285,9 +2312,9 @@ void run_draw(const GpuFrame& f, const GpuCmd& cmd, int panorama = a114_detect, 
                 for (int s = 0; s < c.stages; s++) used |= c.st[s].tex_enabled && c.st[s].texmap == m;
                 for (int i = 0; i < c.nind; i++) used |= c.ind_map[i] == m;
                 max_lod[m] = -1;
-                tex[m] = used ? texture_for(c.tex[m], max_lod[m], st.netricsa) : g_white;
+                tex[m] = used ? texture_for(c.tex[m], max_lod[m], st) : g_white;
             } else if (p->used_texture_mask & (1u << m)) {
-                tex[m] = texture_for(c.tex[m], max_lod[m], st.netricsa);
+                tex[m] = texture_for(c.tex[m], max_lod[m], st);
             }
         }
         if (panorama >= 0) a114_log_inherited_draw(panorama);

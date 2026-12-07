@@ -57,7 +57,11 @@ inline GpuVtxLayout gpu_vtx_layout(uint32_t attrs) {
 struct GpuState {
     bool perspective = false, local_ui = false;
     bool canvas_fitted = false;  // clip X was already corrected while recording this UI draw
-    bool netricsa = false;  // recorded with the draw, even when presentation queues a frame
+    // Bit 0 retains the original NETRICSA flag. Bits 1-2 capture the rocket
+    // atlas selection at record time, even when presentation queues a frame.
+    uint8_t texture_flags = 0;
+    bool netricsa() const { return (texture_flags & 1u) != 0; }
+    unsigned rocket_ammo_mode() const { return texture_flags >> 1; }
     DrawCfg cfg;       // TEV / blend / depth / scissor snapshot (padding zeroed: compared with memcmp)
     float vp[6];       // XF viewport: scale x, y, z, offset x, y, z
     uint32_t cull;     // GENMODE cull mode

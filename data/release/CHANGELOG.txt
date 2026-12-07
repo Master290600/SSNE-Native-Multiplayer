@@ -1,3 +1,11 @@
+1.2.8.8 (Windows x64)
+
+- Fixed HD dual Colts disappearing during shots and corrected the firing animation.
+- Fixed HD Uzi returning to idle after firing.
+- Aligned full-size HD shotgun shells with the chambers and kept them seated during closing.
+- Restored the visible HD rocket variant when changing ammunition types.
+- The optional PAL HD pack is shared with v1.2.8.7.
+
 1.2.8.7 (Windows x64)
   - RecompLauncher Easy Setup and optional PAL HD pack.
   - HD-ready runtime, camera and double Colt fixes.

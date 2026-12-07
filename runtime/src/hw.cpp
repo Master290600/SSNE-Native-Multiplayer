@@ -52,6 +52,7 @@ std::vector<Extent> g_extents;  // sorted by offset
 std::mutex g_disc_mutex;
 fs::path g_model_patch;
 const gc::hd_models::Patch* g_model_patch_spec = nullptr;
+bool g_hd_models_mounted = false;
 
 // ------------------------------------------------------------------ DSP / ARAM (0xCC005000)
 constexpr uint16_t DSPCR_RES = 0x0001, DSPCR_AIINT = 0x0008, DSPCR_ARINT = 0x0020, DSPCR_ARINTMSK = 0x0040,
@@ -385,9 +386,12 @@ void disc_set_model_patch(const std::string& path) {
         : gc::hd_models::find("models/" + g_model_patch.filename().string(), size);
 }
 
+bool disc_hd_models_mounted() { return g_hd_models_mounted; }
+
 bool disc_open(const std::string& data_dir, std::vector<uint8_t>& fst, std::string& error) {
     std::lock_guard<std::mutex> lk(g_disc_mutex);
     g_extents.clear();
+    g_hd_models_mounted = false;
     reset_custom_level_mounts();
     fs::path root = fs::u8path(data_dir);
     auto slurp = [](const fs::path& p) {
@@ -436,7 +440,6 @@ bool disc_open(const std::string& data_dir, std::vector<uint8_t>& fst, std::stri
             add(offset, p);
         }
     }
-    bool mounted = false;
     if (g_model_patch_spec) {
         auto model = hd_model::load(root / "files/Data.ssg", g_model_patch, *g_model_patch_spec);
         for (const auto& extent : g_extents) disc_end = std::max(disc_end, extent.offset + extent.size);
@@ -447,13 +450,13 @@ bool disc_open(const std::string& data_dir, std::vector<uint8_t>& fst, std::stri
             gc::put_be32(model_entry + 8, size);
             g_extents.push_back({offset, size, {}, std::make_shared<const std::vector<uint8_t>>(std::move(model))});
             g_extents.push_back({fst_off, uint32_t(fst.size()), {}, std::make_shared<const std::vector<uint8_t>>(fst)});
-            mounted = true;
+            g_hd_models_mounted = true;
             log_message(std::string("[hd-models] Mounted verified Arsenal archive mode=") + g_model_patch_spec->label);
         } else {
             log_message("[hd-models] Model archive incompatible or incomplete; original models selected");
         }
     }
-    if (!mounted) add(fst_off, root / "sys/fst.bin");
+    if (!g_hd_models_mounted) add(fst_off, root / "sys/fst.bin");
     std::sort(g_extents.begin(), g_extents.end(), [](auto& a, auto& b) { return a.offset < b.offset; });
     fprintf(stdout, "[ssne] disc: %zu extents mapped from %s\n", g_extents.size(), data_dir.c_str());
     return true;

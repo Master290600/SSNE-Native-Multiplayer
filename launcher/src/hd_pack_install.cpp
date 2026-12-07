@@ -190,7 +190,7 @@ bool same_edition(const fs::path& directory, const std::string& manifest) {
 std::string manifest_url() {
     const auto override_url = platform::environment_utf8("SSNE_HD_PACK_MANIFEST_URL");
     if (!override_url.empty()) return override_url;
-    return "https://github.com/" SSNE_UPDATE_REPOSITORY "/releases/download/v" SSNE_VERSION "/SSNE-HD-PAL-manifest.json";
+    return "https://github.com/" SSNE_UPDATE_REPOSITORY "/releases/download/" SSNE_HD_PACK_TAG "/SSNE-HD-PAL-manifest.json";
 }
 
 bool install(const std::string& manifest_url, const fs::path& pack_root, const Fetch& fetch,
