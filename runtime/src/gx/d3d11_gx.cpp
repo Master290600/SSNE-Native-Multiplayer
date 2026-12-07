@@ -433,7 +433,10 @@ void SSNE_GLAPI DrawElements_(GLenum mode,GLsizei count,GLenum type,const void* 
 }
 void SSNE_GLAPI DrawArrays_(GLenum mode,GLint first,GLsizei count){if(mode!=TRIANGLES)throw std::runtime_error("DX11 unsupported primitive");targets();render_state();bind_program();s().context->Draw(count,first);}
 void SSNE_GLAPI GenSamplers_(GLsizei n,GLuint* ids){for(int i=0;i<n;++i){ids[i]=s().next++;s().samplers.try_emplace(ids[i]);}}
-void SSNE_GLAPI SamplerParameteri_(GLuint id,GLenum p,GLint v){parameter(s().samplers.at(id),p,v);}void SSNE_GLAPI SamplerParameterf_(GLuint id,GLenum p,GLfloat v){parameter(s().samplers.at(id),p,int(v));}
+void SSNE_GLAPI SamplerParameteri_(GLuint id,GLenum p,GLint v){
+    parameter(s().samplers.at(id),p==TEXTURE_MAX_LOD?TEXTURE_MAX_LEVEL:p,v);
+}
+void SSNE_GLAPI SamplerParameterf_(GLuint id,GLenum p,GLfloat v){SamplerParameteri_(id,p,int(v));}
 void SSNE_GLAPI BindSampler_(GLuint unit,GLuint id){s().samplers_bound[unit]=id;}
 void SSNE_GLAPI Finish_(){wait_idle();}void SSNE_GLAPI Flush_(){s().context->Flush();}
 void SSNE_GLAPI GenQueries_(GLsizei n,GLuint* ids){for(int i=0;i<n;++i){ids[i]=s().next++;auto& q=s().timers[ids[i]];D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT,0};check(s().device->CreateQuery(&d,&q.disjoint),"timestamp disjoint query");d.Query=D3D11_QUERY_TIMESTAMP;check(s().device->CreateQuery(&d,&q.start),"timestamp start");check(s().device->CreateQuery(&d,&q.end),"timestamp end");}}

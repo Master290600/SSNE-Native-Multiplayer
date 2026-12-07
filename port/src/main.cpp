@@ -35,10 +35,12 @@
 #include <utility>
 #include <iomanip>
 
+#include "gc/native_path.h"
 #include "ssne/audio.h"
 #include "ssne/exi.h"
 #include "ssne/gx.h"
 #include "ssne/gx_gpu.h"
+#include "gc/hd_model_patches.h"
 #include "ssne/hw.h"
 #include "ssne/input.h"
 #include "ssne/recomp_hooks.h"
@@ -400,6 +402,9 @@ void watchdog() {
 // Settings (settings.ini next to the executable, F12 menu).
 port::Settings g_set;
 std::string g_settings_path;
+bool g_hd_pack_available = false;
+bool g_hd_model_choices_available = false;
+const gc::hd_models::Patch* g_active_hd_models = nullptr;
 // Widescreen modes (F8 cycles): factor applied to the game's horizontal field of view in gameplay.
 struct AspectMode { const char* name; float factor; };
 // The last one follows the window (factor 0: its width / height, see aspect_factor).
@@ -861,6 +866,41 @@ uint8_t kbm_glyph(const port::Bind& b) {
     }
 }
 
+// Some valid remaps (function keys, keypad keys, extra mouse buttons) have no
+// prebuilt PAL-size icon. The HD renderer can letter a keycap at its final size.
+std::string extra_keycap_label(const port::Bind& binding) {
+    if (binding.type == port::Bind::MOUSE && binding.code > 0) return "M" + std::to_string(binding.code);
+    if (binding.type != port::Bind::KEY || binding.code <= SDL_SCANCODE_UNKNOWN ||
+        binding.code >= SDL_NUM_SCANCODES) return {};
+    std::string name = SDL_GetScancodeName(SDL_Scancode(binding.code));
+    if (name.starts_with("Keypad ")) name = "Num " + name.substr(7);
+    if (!name.empty() && std::all_of(name.begin(), name.end(), [](unsigned char ch) {
+            return ch >= 32 && ch < 127;
+        })) return name;
+    return "Key " + std::to_string(binding.code);
+}
+
+std::string extra_pad_label(const port::Bind& binding) {
+    if (binding.type == port::Bind::PAD_AXIS) {
+        switch (binding.code) {
+        case SDL_CONTROLLER_AXIS_LEFTX: case SDL_CONTROLLER_AXIS_LEFTY: return "LS";
+        case SDL_CONTROLLER_AXIS_RIGHTX: case SDL_CONTROLLER_AXIS_RIGHTY: return "RS";
+        default: return {};
+        }
+    }
+    if (binding.type != port::Bind::PAD_BUTTON) return {};
+    switch (binding.code) {
+    case SDL_CONTROLLER_BUTTON_GUIDE: return "Home";
+    case SDL_CONTROLLER_BUTTON_MISC1: return "Share";
+    case SDL_CONTROLLER_BUTTON_PADDLE1: return "P1";
+    case SDL_CONTROLLER_BUTTON_PADDLE2: return "P2";
+    case SDL_CONTROLLER_BUTTON_PADDLE3: return "P3";
+    case SDL_CONTROLLER_BUTTON_PADDLE4: return "P4";
+    case SDL_CONTROLLER_BUTTON_TOUCHPAD: return "Touch";
+    default: return {};
+    }
+}
+
 bool g_input_pad = false;  // the last input came from the gamepad ("automatic" on-screen buttons follow it)
 
 // Menus need keys for X and Y (Add / Delete Player in the profile screens): the mouse selects, goes back and scrolls
@@ -877,6 +917,7 @@ SDL_Scancode menu_fallback_key(int act) {
 
 void update_prompts() {
     uint8_t menu[7] = {}, control[7] = {};
+    ssne::HdPromptBindings menu_hd, control_hd;
     static const int kSlots[7] = {port::ACT_A, port::ACT_B, port::ACT_X, port::ACT_Y, port::ACT_Z, port::ACT_L, port::ACT_R};
     std::string style = g_set.prompts;
     if (style == "auto") {
@@ -895,20 +936,57 @@ void update_prompts() {
                 if (uint8_t g = (keys_only && b[k].type != port::Bind::KEY) ? 0 : kbm_glyph(b[k])) return g;
             return uint8_t(0);
         };
+        auto first_label = [](const port::Bind* b, bool keys_only) {
+            for (int k = 0; k < port::Settings::kKbSlots; ++k) {
+                if (keys_only && b[k].type != port::Bind::KEY) continue;
+                if (kbm_glyph(b[k])) return std::string{};
+                auto label = extra_keycap_label(b[k]);
+                if (!label.empty()) return label;
+            }
+            return std::string{};
+        };
         for (int s = 0; s < 7; s++) {
             control[s] = first(g_set.kb[kSlots[s]], false);
             menu[s] = first(g_set.kb[kSlots[s]], true);
-            if (SDL_Scancode f = menu_fallback_key(kSlots[s])) menu[s] = kbm_glyph(port::Bind::key(f));
+            control_hd.labels[s] = first_label(g_set.kb[kSlots[s]], false);
+            menu_hd.labels[s] = first_label(g_set.kb[kSlots[s]], true);
+            if (SDL_Scancode f = menu_fallback_key(kSlots[s])) {
+                menu[s] = kbm_glyph(port::Bind::key(f));
+                menu_hd.labels[s].clear();
+            }
         }
-        if (uint8_t g = first(g_set.kb[port::ACT_L], true)) menu[0] = g;
-        for (const port::Bind& b : g_set.kb[port::ACT_START])
-            if (b == port::Bind::key(SDL_SCANCODE_ESCAPE)) menu[1] = kbm_glyph(b);
+        auto jump_label = first_label(g_set.kb[port::ACT_L], true);
+        if (uint8_t g = first(g_set.kb[port::ACT_L], true)) {
+            menu[0] = g;
+            menu_hd.labels[0] = jump_label;
+        } else if (!jump_label.empty()) {
+            menu_hd.labels[0] = jump_label;
+        }
+        for (const port::Bind& b : g_set.kb[port::ACT_START]) {
+            if (b != port::Bind::key(SDL_SCANCODE_ESCAPE)) continue;
+            menu[1] = kbm_glyph(b);
+            menu_hd.labels[1].clear();
+        }
+        menu_hd.start_icon = first(g_set.kb[port::ACT_START], true);
+        control_hd.start_icon = first(g_set.kb[port::ACT_START], false);
+        menu_hd.start_label = first_label(g_set.kb[port::ACT_START], true);
+        control_hd.start_label = first_label(g_set.kb[port::ACT_START], false);
     } else if (style != "gamecube") {
         bool ps = style == "playstation";
-        for (int s = 0; s < 7; s++) menu[s] = control[s] = prompt_glyph(g_set.pad[kSlots[s]], ps);
-        if (g_set.pad[port::ACT_L].type == port::Bind::PAD_BUTTON) menu[0] = prompt_glyph(g_set.pad[port::ACT_L], ps);
+        for (int s = 0; s < 7; s++) {
+            const auto& binding = g_set.pad[kSlots[s]];
+            menu[s] = control[s] = prompt_glyph(binding, ps);
+            if (!control[s]) menu_hd.labels[s] = control_hd.labels[s] = extra_pad_label(binding);
+        }
+        if (g_set.pad[port::ACT_L].type == port::Bind::PAD_BUTTON) {
+            menu[0] = prompt_glyph(g_set.pad[port::ACT_L], ps);
+            menu_hd.labels[0] = menu[0] ? std::string{} : extra_pad_label(g_set.pad[port::ACT_L]);
+        }
+        const auto& start = g_set.pad[port::ACT_START];
+        menu_hd.start_icon = control_hd.start_icon = prompt_glyph(start, ps);
+        if (!menu_hd.start_icon) menu_hd.start_label = control_hd.start_label = extra_pad_label(start);
     }
-    ssne::set_button_prompts(menu, control);
+    ssne::set_button_prompts(menu, control, menu_hd, control_hd);
 }
 
 struct WheelPulse {
@@ -1871,6 +1949,7 @@ void apply_split(SDL_Window* win) {
 }
 
 void apply_settings(SDL_Window* win) {
+    ssne::gx_set_hd_textures(g_hd_pack_available && g_set.hd_textures);
     if(getenv("SSNE_TEST_HIDDEN")){g_set.fullscreen=false;g_set.display=-1;}
     {
         ssne::Cheats c;
@@ -1960,6 +2039,8 @@ int main(int argc, char** argv) {
         }
     }
     const std::string asset_directory=base_dir;
+    std::string hd_edition;
+    bool hd_scale_override = false;
     for(int i=1;i<argc;++i) {
         std::string a=argv[i];
         if(a=="--user-dir"){
@@ -1970,6 +2051,21 @@ int main(int argc, char** argv) {
             const auto path=directory.u8string();
             base_dir.assign(path.begin(),path.end());
             base_dir+="/";
+        }
+        else if (a == "--hd-remaster") {
+            if (i + 1 >= argc) { fprintf(stderr, "Missing HD edition.\n"); return 1; }
+            hd_edition = argv[++i];
+            if (!port::startup::valid_hd_edition(hd_edition)) {
+                fprintf(stderr, "Invalid HD edition.\n");
+                return 1;
+            }
+        }
+        else if (a == "--hd-texture-max-scale") {
+            if (i + 1 >= argc || !ssne::gx_set_hd_texture_max_scale(argv[++i])) {
+                fprintf(stderr, "HD texture scale must be 0 (full resolution) or an integer from 2 to 16.\n");
+                return 1;
+            }
+            hd_scale_override = true;
         }
         else if(a=="--custom-downloads" && i+1<argc)custom_downloads=argv[++i];
         else if(a=="--player-skin"){
@@ -2100,8 +2196,65 @@ int main(int argc, char** argv) {
             : gc::custom::read_catalog_file(std::filesystem::u8path(g_custom_catalog_path),std::filesystem::u8path(data_dir));
         port::coop::configure_custom_levels(std::move(catalog));
     } catch(const std::exception& e) {fprintf(stderr,"Cannot load custom level catalogue: %s\n",e.what());return 1;}
-    {std::ifstream fst(std::filesystem::u8path(data_dir+"/sys/fst.bin"),std::ios::binary|std::ios::ate);if(fst&&fst.tellg()>0&&fst.tellg()<4*1024*1024){std::string bytes(size_t(fst.tellg()),'\0');fst.seekg(0);fst.read(bytes.data(),bytes.size());if(bytes.find("EditorSurvivalResources.ssw")!=std::string::npos&&std::filesystem::is_regular_file(std::filesystem::u8path(data_dir+"/files/EditorSurvivalResources.ssw")))ssne::configure_native_survival_project_resources();}}
-    {std::ifstream boot(std::filesystem::u8path(data_dir+"/sys/boot.bin"),std::ios::binary);char id[6]{};boot.read(id,6);g_native_frontend_enabled=boot && std::string(id,6)=="G3BP9G";}
+    const auto data_root = std::filesystem::u8path(data_dir);
+    const auto boot_path = gc::native_path(data_root / "sys/boot.bin");
+    {
+        std::ifstream fst(gc::native_path(data_root / "sys/fst.bin"), std::ios::binary | std::ios::ate);
+        if (fst && fst.tellg() > 0 && fst.tellg() < 4 * 1024 * 1024) {
+            std::string bytes(size_t(fst.tellg()), '\0');
+            fst.seekg(0);
+            fst.read(bytes.data(), bytes.size());
+            if (bytes.find("EditorSurvivalResources.ssw") != std::string::npos &&
+                std::filesystem::is_regular_file(gc::native_path(data_root / "files/EditorSurvivalResources.ssw")))
+                ssne::configure_native_survival_project_resources();
+        }
+    }
+    {
+        std::ifstream boot(boot_path, std::ios::binary);
+        char id[6]{};
+        g_native_frontend_enabled = bool(boot.read(id, 6)) && std::string(id, 6) == "G3BP9G";
+    }
+    if (g_native_frontend_enabled || !hd_edition.empty()) {
+        auto game_dir = install_root;
+        if (game_dir.filename().empty()) game_dir = game_dir.parent_path();
+        if (game_dir.filename() == "Multiplayer") game_dir = game_dir.parent_path();
+        if (hd_edition.empty() && !game_dir.empty()) {
+            // The launcher checkbox controls downloads. F12 can use the installed
+            // edition even when the game was started from Explorer or a shortcut.
+            auto installed = port::startup::read_hd_settings(game_dir);
+            hd_edition = std::move(installed.edition);
+            if (!hd_edition.empty() && installed.memory_saver && !hd_scale_override)
+                ssne::gx_set_hd_texture_max_scale("2");
+        }
+        const auto remaster = game_dir / "TexturePacks" / "HD-Remaster" / hd_edition;
+        if (!hd_edition.empty() && g_native_frontend_enabled &&
+            std::filesystem::is_regular_file(gc::native_path(remaster / "SSNE-HD-PAL-manifest.json"), layout_error)) {
+            const auto path = remaster.u8string();
+            ssne::gx_set_hd_texture_directory(std::string(path.begin(), path.end()));
+            g_hd_pack_available = true;
+            ssne::gx_set_hd_textures(g_set.hd_textures);
+            const auto available = [&](const char* member) {
+                std::error_code ec;
+                const auto size = std::filesystem::file_size(gc::native_path(remaster / member), ec);
+                return ec ? nullptr : gc::hd_models::find(member, size);
+            };
+            const auto* arsenal = available(gc::hd_models::arsenal.member);
+            const auto* weapons = available(gc::hd_models::weapons.member);
+            const auto* hands = available(gc::hd_models::hands.member);
+            g_hd_model_choices_available = arsenal && weapons && hands;
+            if (g_set.hd_weapon_models) g_active_hd_models = g_set.hd_hands ? arsenal : weapons;
+            else if (g_set.hd_hands) g_active_hd_models = hands;
+            if (g_active_hd_models) {
+                const auto patch_path = (remaster / g_active_hd_models->member).u8string();
+                ssne::disc_set_model_patch(std::string(patch_path.begin(), patch_path.end()));
+            }
+            fprintf(stdout, "[hd-settings] textures=%d models=%s\n", g_set.hd_textures,
+                    g_active_hd_models ? g_active_hd_models->label : "original");
+        } else if (!hd_edition.empty()) {
+            fprintf(stderr, "[hd-textures] PAL HD edition is unavailable; using original textures\n");
+        }
+        layout_error.clear();
+    }
     if(g_native_frontend_enabled)ssne::native_party_extended_memory(true);
     if(!g_editor_debug_path.empty()){
         if(!g_native_frontend_enabled){fprintf(stderr,"Editor logic diagnostics require the PAL game revision.\n");return 1;}
@@ -2110,7 +2263,7 @@ int main(int argc, char** argv) {
     }
 
     if(g_net_host || g_net_client){fprintf(stderr,"Use --coop-host or --coop-join with this integration build.\n");return 1;}
-    if(g_native_frontend_enabled && std::filesystem::exists(std::filesystem::u8path(data_dir)/"files/ps2-skin-content.txt")) {
+    if(g_native_frontend_enabled && std::filesystem::exists(gc::native_path(data_root/"files/ps2-skin-content.txt"))) {
         // Offline play and the ordinary local multiplayer carousel need the
         // verified character/map extension before any network session exists.
         try { (void)port::coop::ps2_content_fingerprint(std::filesystem::u8path(data_dir),0); }
@@ -2121,11 +2274,10 @@ int main(int argc, char** argv) {
     if (memcard.empty()) {
         // One card per region, like Dolphin (a PAL save isn't a USA save): the disc ID's 4th letter is the region.
         std::string region = "USA";
-        if (FILE* bf = fopen((data_dir + "/sys/boot.bin").c_str(), "rb")) {
+        if (std::ifstream boot(boot_path, std::ios::binary); boot) {
             char id[4] = {};
-            if (fread(id, 1, 4, bf) == 4 && (id[3] == 'P' || id[3] == 'D' || id[3] == 'F')) region = "EUR";
+            if (boot.read(id, 4) && (id[3] == 'P' || id[3] == 'D' || id[3] == 'F')) region = "EUR";
             else if (id[3] == 'J') region = "JAP";
-            fclose(bf);
         }
         const auto existing=base_dir+"saves/Host-MemoryCardA."+region+".raw";
         memcard = g_native_frontend_enabled && std::filesystem::exists(std::filesystem::u8path(existing))?existing:base_dir + "saves/MemoryCardA." + region + ".raw";
@@ -2134,13 +2286,17 @@ int main(int argc, char** argv) {
     else ssne::exi_configure_memcard(memcard=="-"?std::string():memcard);
     {   // save states: states/<disc ID>/slotN.state (+ .bmp thumbnail)
         std::string id = "unknown";
-        if (FILE* bf = fopen((data_dir + "/sys/boot.bin").c_str(), "rb")) {
+        if (std::ifstream boot(boot_path, std::ios::binary); boot) {
             char b[7] = {};
-            if (fread(b, 1, 6, bf) == 6) id = b;
-            fclose(bf);
+            if (boot.read(b, 6)) id = b;
         }
         g_states_dir = base_dir + "states/" + id + "/";
         if(network_game())g_states_dir+="coop/";
+        else if (g_active_hd_models) {
+            // Quick saves contain raw guest pointers to the mounted archive and FST.
+            const auto* profile = g_active_hd_models->save_profile;
+            g_states_dir += std::string("hd-") + (profile ? profile : g_active_hd_models->label) + "/";
+        }
     }
     if(g_coop_host || g_coop_client) {
         if(g_net_host || g_net_client || (g_coop_host && g_coop_client)){fprintf(stderr,"Select exactly one network role.\n");return 1;}
@@ -2149,7 +2305,7 @@ int main(int argc, char** argv) {
         if(g_coop_host){
             try{g_coop_save_identity=port::coop::savefile::identify(std::filesystem::u8path(data_dir));}
             catch(const std::exception& e){fprintf(stderr,"Cannot initialize cooperative saves: %s\n",e.what());return 1;}
-            std::ifstream boot(std::filesystem::u8path(data_dir+"/sys/boot.bin"),std::ios::binary);
+            std::ifstream boot(boot_path,std::ios::binary);
             unsigned char id[4]{};boot.read(reinterpret_cast<char*>(id),4);
             if(!boot){fprintf(stderr,"Cannot read cooperative game identity.\n");return 1;}
             for(auto c:id)g_coop_save_identity.game=(g_coop_save_identity.game<<8)|c;
@@ -2611,6 +2767,13 @@ int main(int argc, char** argv) {
         draw_overlay(data_dir, dt);
         {
             port::MenuInfo mi;
+            mi.hd_pack_available = g_hd_pack_available;
+            mi.hd_model_choices_available = g_hd_model_choices_available;
+            if (g_active_hd_models) {
+                const std::string_view member = g_active_hd_models->member;
+                mi.hd_weapon_models_active = member != gc::hd_models::hands.member;
+                mi.hd_hands_active = member != gc::hd_models::weapons.member;
+            }
             mi.network=network_game();mi.network_host=g_coop_host;mi.bot_controls=g_coop_host?draw_bot_controls:nullptr;
             mi.gpu_active = g_gpu;
             mi.vulkan_active = vulkan && g_gpu;

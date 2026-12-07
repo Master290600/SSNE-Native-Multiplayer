@@ -44,7 +44,7 @@ cmake -S "$ROOT" -B "$BUILD" -DSSNE_PGO_PROFILE="$PGO" >/dev/null
 cmake --build "$BUILD" --target ssne-launcher gctool ssne-recomp ssne-port
 
 rm -rf "$OUT"; mkdir -p "$OUT/build-kit/lib/port" "$OUT/build-kit/include" "$OUT/licenses"
-cp "$BUILD/bin/SSNE-RECOOP-Native" "$BUILD/bin/gctool" "$ROOT/data/known_dumps.txt" "$OUT/"
+cp "$BUILD/bin/SSNE-RECOOP-Native" "$BUILD/bin/gctool" "$ROOT/data/known_dumps.txt" "$ROOT/recomplauncher.json" "$OUT/"
 cp "$BUILD/bin/build-kit/SSNE-RECOOP-Native" "$ROOT/data/symbols/G3BE9G_r1.sym" "$ROOT/data/symbols/G3BP9G_r0.sym" "$OUT/build-kit/"
 strip "$OUT/SSNE-RECOOP-Native" "$OUT/gctool" "$OUT/build-kit/SSNE-RECOOP-Native"
 VERSION=$(sed -n 's/^version *= *//p' "$ROOT/data/kit/kit.ini")

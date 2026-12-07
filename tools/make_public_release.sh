@@ -28,7 +28,7 @@ cmake --build "$BUILD" --target ssne-launcher gctool ssne-recomp ssne-port
 
 STRIP=$LLVM/bin/llvm-strip
 rm -rf "$OUT"; mkdir -p "$OUT/build-kit/lib/port" "$OUT/build-kit/include" "$OUT/licenses"
-cp "$BUILD/bin/SSNE-RECOOP-Native.exe" "$BUILD/bin/gctool.exe" "$ROOT/data/known_dumps.txt" "$OUT/"
+cp "$BUILD/bin/SSNE-RECOOP-Native.exe" "$BUILD/bin/gctool.exe" "$ROOT/data/known_dumps.txt" "$ROOT/recomplauncher.json" "$OUT/"
 cp "$BUILD/bin/build-kit/SSNE-RECOOP-Native.exe" "$ROOT/data/symbols/G3BE9G_r1.sym" "$ROOT/data/symbols/G3BP9G_r0.sym" "$ROOT/data/kit/kit.ini" "$OUT/build-kit/"
 "$STRIP" "$OUT/SSNE-RECOOP-Native.exe" "$OUT/gctool.exe" "$OUT/build-kit/SSNE-RECOOP-Native.exe"
 cp -r "$ROOT/runtime/include/ssne" "$OUT/build-kit/include/"

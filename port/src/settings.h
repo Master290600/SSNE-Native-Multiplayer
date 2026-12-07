@@ -54,9 +54,12 @@ struct Settings {
     int aspect = 1;                // 0 4:3, 1 16:9, 2 21:9, 3 automatic (the window's)
     int anisotropy = 1;            // anisotropic filtering 1 (off), 2, 4, 8, 16
     std::string antialiasing = "off";  // off, fxaa, msaa2, msaa4, msaa8, ssaa (2x automatic resolution, filtered down)
-    int fps_limit = 60;            // 60 original, 120, 144, 0 unlimited (lowest kMinFpsLimit)
+    int fps_limit = 0;             // 0 unlimited; capped settings are at least kMinFpsLimit
     int fov = 63;                  // gameplay vertical field of view in degrees (63 = original)
-    bool vsync = true;
+    bool vsync = false;
+    bool hd_textures = true;
+    bool hd_weapon_models = true;
+    bool hd_hands = true;
     bool sync_display = true;      // 60 Hz display + vsync + 60 fps: tick the game with the display (no repeated frames)
     bool gx_thread = true;         // graphics commands processed on their own thread (read at start)
     bool gpu_vertex = true;        // GPU renderer: texture coordinates and lighting computed on the GPU (read at start)

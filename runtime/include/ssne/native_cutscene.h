@@ -16,4 +16,5 @@ bool native_cutscene_presenting();
 // True only when the original cinematic viewport and render mask select it.
 bool native_cutscene_is_presenting(uint32_t object);
 unsigned native_cutscene_camera_differences(const std::array<float,14>&);
+void trace_native_cutscene_frame();
 }

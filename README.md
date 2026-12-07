@@ -1,5 +1,15 @@
 # SSNE-RECOOP-Native
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
+## RecompLauncher
+
+Use Easy Setup with your own European GameCube disc image (G3BP9G, revision 0).
+The Windows build also accepts the optional European PS2 ISO (SLES-52450).
+The optional PAL HD download runs only when enabled in Easy Setup or in the standalone launcher.
+After installation, **F12 > HD** controls HD textures, weapons and hands.
+Restart the game after changing the models. Managed settings and saves live in `recompdata`.
+
 Unofficial Windows native port of **Serious Sam: Next Encounter** with integrated
 multiplayer. Based on Silly ReEncounter and SSNE-Native. The launcher builds the
 game locally from your own supported GameCube disc image.
@@ -48,7 +58,7 @@ Hosts can copy an invitation code from the lobby. Friends can join with the code
 
 ### Custom crosshair PNGs
 
-In the native PAL game, open **F12 > Graphics > Crosshair**. Copy your PNGs into
+In the native PAL game, open **F12 > HD > Crosshair**. Copy your PNGs into
 `crosshairs/` beside the game executable; the integrated multiplayer game uses
 `Multiplayer/crosshairs/`. Press **Refresh**, choose a texture and enable
 **Use custom PNG**. The preview, size and opacity controls apply locally and

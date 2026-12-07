@@ -19,6 +19,7 @@
 #include <string>
 
 #include "platform.h"
+#include "recomplauncher.h"
 
 #include "launcher_app.h"
 #include "theme.h"
@@ -259,7 +260,10 @@ static int launcher_main(int argc, char** argv) {
 }
 
 int main(int argc,char** argv) {
-    try { return launcher_main(argc,argv); }
+    try {
+        if (const auto result = launcher::recomplauncher_command(argc, argv)) return *result;
+        return launcher_main(argc,argv);
+    }
     catch(const std::exception& error) {
         fprintf(stderr,"Launcher failed while %s: %s\n",startup_stage,error.what());
         fflush(stderr);

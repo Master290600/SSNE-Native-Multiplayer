@@ -12,6 +12,9 @@ struct LauncherConfig {
     bool fullscreen = false;
     bool include_ps2_content = true;
     bool desktop_shortcut = false;
+    bool include_hd_textures = false;
+    bool hd_memory_saver = false;
+    std::string hd_edition;
     bool check_updates = true;  // ask GitHub for a newer release at start
     std::string skip_version;   // a release the player chose to skip
 

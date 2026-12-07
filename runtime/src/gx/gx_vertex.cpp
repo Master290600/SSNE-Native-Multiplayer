@@ -12,6 +12,8 @@
 #include "ssne/ppc_context.h"
 
 namespace ssne::gx {
+bool gpu_capture_a114_sky_positions();
+
 
 namespace {
 
@@ -830,7 +832,22 @@ bool gpu_draw(uint8_t prim, int vat, const uint8_t* data, uint32_t count) {
     if (!F.valid) build_fmt(vat & 7, F);
     if (!F.ok) return false;
     const DrawSetup& S = F.S;
-    const GpuVcfg& vc = F.vc;
+    // Only the two witnessed image descriptors, quad counts and indexed
+    // world positions can carry the extra attribute for this local sky.
+    constexpr uint32_t white_image0 = 1u | (1u << 10) | (4u << 20);
+    constexpr uint32_t sky_image0 = 255u | (255u << 10) | (14u << 20);
+    const uint32_t image0 = g.bp[0x88] & 0x00ffffff;
+    const bool keep_sky_pos = prim == PRIM_QUADS &&
+        ((image0 == white_image0 && (count == 4 || count == 8)) ||
+         (image0 == sky_image0 && (count == 4 || count == 12))) &&
+        S.pos_d.n == 3 && S.pos_d.type == 3 && S.pos_d.fmt == 4 && !S.ortho &&
+        (g.cp[0xB0] & 0xff) == 12 && gpu_capture_a114_sky_positions();
+    GpuVcfg with_sky_pos;
+    if (keep_sky_pos) {
+        with_sky_pos = F.vc;
+        with_sky_pos.attrs |= VA_RPOS;
+    }
+    const GpuVcfg& vc = keep_sky_pos ? with_sky_pos : F.vc;
     const uint32_t attrs = vc.attrs;
 
     // Per-batch parameters: only the rows / lights the shader reads (other values would split batches for nothing).
@@ -872,7 +889,7 @@ bool gpu_draw(uint8_t prim, int vat, const uint8_t* data, uint32_t count) {
     double zlo = std::max(std::min(zn, zf) + 1e-5, 1e-5), zhi = std::min(std::max(zn, zf) - 1e-5, 1.0 - 1e-5);
     double vp2 = double(xfr_f(0x1C)), vp5 = double(xfr_f(0x1F));
     bool zsnap = false;
-    if (F.world != GpuDrawFmt::WorldInput::Generic) {
+    if (!keep_sky_pos && F.world != GpuDrawFmt::WorldInput::Generic) {
         auto write = [&]<GpuDrawFmt::WorldInput input>() {
             return S.ortho ? write_world_vertices<input,true>(F,data,count,out,zlo,zhi,vp2,vp5)
                            : write_world_vertices<input,false>(F,data,count,out,zlo,zhi,vp2,vp5);

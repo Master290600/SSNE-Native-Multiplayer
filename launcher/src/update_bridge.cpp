@@ -148,6 +148,10 @@ int run_update() {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    if (platform::environment_utf8("RECOMPLAUNCHER") == "1") {
+        std::fprintf(stderr, "RecompLauncher manages updates for this installation.\n");
+        return 1;
+    }
     try {
         return run_update();
     } catch (const std::exception& error) {

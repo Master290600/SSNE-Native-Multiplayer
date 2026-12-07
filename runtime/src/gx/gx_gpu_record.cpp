@@ -407,7 +407,9 @@ float refresh_state(std::size_t count, Read position) {
     const bool ui=frontend_presenting() || (perspective?netplay_render_gui_camera():netplay_render_ui());
     const float canvas_factor = draw_canvas_factor(loading_canvas_factor(), !perspective, R->saw_art_backdrop, count, position);
     const bool canvas_fitted = canvas_factor > 1.f;
-    if (R->state.perspective != perspective || R->state.local_ui != ui || R->state.canvas_fitted != canvas_fitted)
+    const bool netricsa = !perspective && netricsa_canvas();
+    if (R->state.perspective != perspective || R->state.local_ui != ui ||
+        R->state.canvas_fitted != canvas_fitted || R->state.netricsa != netricsa)
         g_cfg_dirty = true;
     GpuState& st = R->state;
     if (g_cfg_dirty) {
@@ -417,6 +419,7 @@ float refresh_state(std::size_t count, Read position) {
         st.perspective = perspective;
         st.local_ui = ui;
         st.canvas_fitted = canvas_fitted;
+        st.netricsa = netricsa;
         g_cfg_dirty = false;
         R->state_index = ~0u;
     }
@@ -428,6 +431,7 @@ float refresh_state(std::size_t count, Read position) {
         fresh.perspective = perspective;
         fresh.local_ui = ui;
         fresh.canvas_fitted = canvas_fitted;
+        fresh.netricsa = netricsa;
         build_cfg(fresh.cfg);
         for (int i = 0; i < 6; i++) fresh.vp[i] = xfr_f(0x1A + i);
         fresh.cull = (g.bp[0x00] >> 14) & 3;

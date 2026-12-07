@@ -218,6 +218,35 @@ bool crosshair_controls(Settings& s,const MenuInfo& info) {
     return changed;
 }
 
+bool tab_hd(Settings& s, const MenuInfo& info) {
+    bool changed = false;
+    ImGui::BeginDisabled(!info.hd_pack_available || !info.gpu_active);
+    changed |= menu_ui::Checkbox("HD textures", &s.hd_textures);
+    trace_crosshair_widget("hd_textures", info.hd_pack_available && info.gpu_active);
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!info.hd_model_choices_available);
+    changed |= menu_ui::Checkbox("HD weapon models", &s.hd_weapon_models);
+    trace_crosshair_widget("hd_weapon_models", info.hd_model_choices_available);
+    changed |= menu_ui::Checkbox("HD hands", &s.hd_hands);
+    trace_crosshair_widget("hd_hands", info.hd_model_choices_available);
+    ImGui::EndDisabled();
+
+    if (!info.hd_pack_available) {
+        menu_ui::TextWrapped("Install the optional HD pack in the launcher.");
+    } else {
+        if (!info.gpu_active)
+            menu_ui::TextWrapped("HD textures require the GPU renderer.");
+        if (!info.hd_model_choices_available) {
+            menu_ui::TextWrapped("Install the updated HD model pack in the launcher for separate model options.");
+        } else if (s.hd_weapon_models != info.hd_weapon_models_active || s.hd_hands != info.hd_hands_active) {
+            menu_ui::TextColored(kWarn, "Restart the game to apply changes to weapons and hands.");
+        } else {
+            menu_ui::TextWrapped("Texture changes apply immediately. Model changes apply after restarting the game.");
+        }
+    }
+    return changed;
+}
+
 bool tab_graphics(Settings& s, const MenuInfo& info) {
     bool ch = false;
     struct RendererChoice { const char* value; const char* label; };
@@ -280,7 +309,7 @@ bool tab_graphics(Settings& s, const MenuInfo& info) {
         help("The screen used for fullscreen (and where the window opens).");
     }
     ch |= menu_ui::Checkbox("Vertical sync", &s.vsync);
-    help("Syncs to your monitor's refresh rate: no tearing. Turn it off only with a frame rate limit set.");
+    help("Matches your monitor's refresh rate to prevent tearing.");
     {
         ImGui::SetNextItemWidth(300);
         ch |= menu_ui::Combo("Info bar at the top  (Shift+F1)", &s.top_bar, "Hidden\0Frame rate only\0Full (frame rate, key hints)\0");
@@ -292,7 +321,7 @@ bool tab_graphics(Settings& s, const MenuInfo& info) {
 
     menu_ui::SeparatorText("Frame rate");
     static const int kFps[] = {60, 120, 144, 165, 240, 0};
-    static const char* kFpsNames[] = {"60 (original)", "120", "144", "165", "240", "Unlimited (vsync)"};
+    static const char* kFpsNames[] = {"60 (original)", "120", "144", "165", "240", "Unlimited"};
     int cur = 0;
     for (int i = 0; i < 6; i++) if (kFps[i] == s.fps_limit) cur = i;
     ImGui::SetNextItemWidth(260);
@@ -906,6 +935,9 @@ bool draw_menu(Settings& s, const MenuInfo& info) {
     if(g_capture_warning){ImGui::PushStyleColor(ImGuiCol_Text,kWarn);menu_ui::TextWrapped("%s",menu_ui::text(g_capture_warning));ImGui::PopStyleColor();}
     if (ImGui::BeginTabBar("##tabs")) {
         if (menu_ui::BeginTabItem("Graphics", nullptr, g_select_tab == 0 ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("##g"); ch |= tab_graphics(s, info); ImGui::EndChild(); ImGui::EndTabItem(); }
+        const bool hd_tab = menu_ui::BeginTabItem("HD");
+        trace_crosshair_widget("tab_hd");
+        if (hd_tab) { ch |= tab_hd(s, info); ImGui::EndTabItem(); }
         if (menu_ui::BeginTabItem("Audio", nullptr, g_select_tab == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("##a"); ch |= tab_audio(s); ImGui::EndChild(); ImGui::EndTabItem(); }
         if (menu_ui::BeginTabItem("Keyboard & Mouse", nullptr, g_select_tab == 2 ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("##k"); ch |= tab_keyboard(s); ImGui::EndChild(); ImGui::EndTabItem(); }
         if (menu_ui::BeginTabItem("Gamepad", nullptr, g_select_tab == 3 ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("##p"); ch |= tab_gamepad(s, info); ImGui::EndChild(); ImGui::EndTabItem(); }

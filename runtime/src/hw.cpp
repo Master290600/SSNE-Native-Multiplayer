@@ -3,6 +3,7 @@
 #include "ssne/hw.h"
 #include "ssne/custom_level_mount.h"
 #include "state_io.h"
+#include "hd_model_archive.h"
 
 #include <algorithm>
 #include <atomic>
@@ -20,11 +21,13 @@
 #include <vector>
 
 #include "gc/bytes.h"
+#include "gc/native_path.h"
 #include "ssne/audio.h"
 #include "ssne/exi.h"
 #include "ssne/gx.h"
 #include "ssne/input.h"
 #include "ssne/ppc_context.h"
+#include "ssne/runtime.h"
 #include "ssne/scheduler.h"
 
 namespace fs = std::filesystem;
@@ -47,6 +50,8 @@ struct Extent {
 };
 std::vector<Extent> g_extents;  // sorted by offset
 std::mutex g_disc_mutex;
+fs::path g_model_patch;
+const gc::hd_models::Patch* g_model_patch_spec = nullptr;
 
 // ------------------------------------------------------------------ DSP / ARAM (0xCC005000)
 constexpr uint16_t DSPCR_RES = 0x0001, DSPCR_AIINT = 0x0008, DSPCR_ARINT = 0x0020, DSPCR_ARINTMSK = 0x0040,
@@ -368,39 +373,87 @@ std::mutex g_vi_mutex;
 // ------------------------------------------------------------------ public
 
 bool disc_open(const std::string& data_dir, std::string& error) {
+    std::vector<uint8_t> fst;
+    return disc_open(data_dir, fst, error);
+}
+
+void disc_set_model_patch(const std::string& path) {
+    g_model_patch = fs::u8path(path);
+    std::error_code error;
+    const auto size = fs::file_size(gc::native_path(g_model_patch), error);
+    g_model_patch_spec = error ? nullptr
+        : gc::hd_models::find("models/" + g_model_patch.filename().string(), size);
+}
+
+bool disc_open(const std::string& data_dir, std::vector<uint8_t>& fst, std::string& error) {
     std::lock_guard<std::mutex> lk(g_disc_mutex);
     g_extents.clear();
     reset_custom_level_mounts();
     fs::path root = fs::u8path(data_dir);
     auto slurp = [](const fs::path& p) {
-        std::ifstream in(p, std::ios::binary);
+        std::ifstream in(gc::native_path(p), std::ios::binary);
         return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), {});
     };
     auto boot = slurp(root / "sys/boot.bin");
-    auto fst = slurp(root / "sys/fst.bin");
+    fst = slurp(root / "sys/fst.bin");
     if (boot.size() < 0x440 || fst.size() < 12) { error = "sys/boot.bin or sys/fst.bin missing in " + data_dir; return false; }
     uint32_t dol_off = gc::be32(&boot[0x420]), fst_off = gc::be32(&boot[0x424]);
     auto add = [&](uint64_t off, const fs::path& p) {
         std::error_code ec;
-        auto sz = fs::file_size(p, ec);
-        if (!ec) g_extents.push_back({off, uint32_t(sz), p});
+        auto file = gc::native_path(p);
+        auto sz = fs::file_size(file, ec);
+        if (!ec) g_extents.push_back({off, uint32_t(sz), std::move(file)});
     };
     add(0, root / "sys/boot.bin");
     add(0x440, root / "sys/bi2.bin");
     add(0x2440, root / "sys/apploader.img");
     add(dol_off, root / "sys/main.dol");
-    add(fst_off, root / "sys/fst.bin");
-
-    uint32_t count = gc::be32(&fst[8]);
-    const char* strtab = reinterpret_cast<const char*>(&fst[count * 12]);
+    const uint32_t count = gc::be32(&fst[8]);
+    if (!count || count > fst.size() / 12) { error = "Invalid disc file table"; return false; }
+    const size_t names_start = size_t(count) * 12;
+    const auto* strtab = reinterpret_cast<const char*>(fst.data() + names_start);
+    const size_t names_size = fst.size() - names_start;
     std::vector<std::pair<uint32_t, fs::path>> dirs{{count, root / "files"}};
+    uint8_t* model_entry = nullptr;
+    uint64_t disc_end = uint64_t(fst_off) + fst.size();
     for (uint32_t i = 1; i < count && (i + 1) * 12 <= fst.size(); i++) {
         while (dirs.size() > 1 && i >= dirs.back().first) dirs.pop_back();
-        const uint8_t* e = &fst[i * 12];
-        fs::path p = dirs.back().second / fs::u8path(strtab + (gc::be32(e) & 0xFFFFFF));
+        uint8_t* e = &fst[i * 12];
+        const uint32_t name_offset = gc::be32(e) & 0xFFFFFF;
+        if (name_offset >= names_size || !memchr(strtab + name_offset, 0, names_size - name_offset)) {
+            error = "Invalid name in disc file table";
+            return false;
+        }
+        const char* name = strtab + name_offset;
+        fs::path p = dirs.back().second / fs::u8path(name);
         if (e[0]) dirs.push_back({gc::be32(e + 8), p});
-        else add(gc::be32(e + 4), p);
+        else {
+            const uint32_t offset = gc::be32(e + 4);
+            if (g_model_patch_spec) {
+                disc_end = std::max(disc_end, uint64_t(offset) + gc::be32(e + 8));
+                if (dirs.size() == 1 && !strcmp(name, "Data.ssg")) model_entry = e;
+            }
+            add(offset, p);
+        }
     }
+    bool mounted = false;
+    if (g_model_patch_spec) {
+        auto model = hd_model::load(root / "files/Data.ssg", g_model_patch, *g_model_patch_spec);
+        for (const auto& extent : g_extents) disc_end = std::max(disc_end, extent.offset + extent.size);
+        const uint64_t offset = (disc_end + 32767) & ~uint64_t(32767);
+        if (model_entry && !model.empty() && offset <= UINT32_MAX && model.size() <= UINT32_MAX - offset) {
+            const auto size = uint32_t(model.size());
+            gc::put_be32(model_entry + 4, uint32_t(offset));
+            gc::put_be32(model_entry + 8, size);
+            g_extents.push_back({offset, size, {}, std::make_shared<const std::vector<uint8_t>>(std::move(model))});
+            g_extents.push_back({fst_off, uint32_t(fst.size()), {}, std::make_shared<const std::vector<uint8_t>>(fst)});
+            mounted = true;
+            log_message(std::string("[hd-models] Mounted verified Arsenal archive mode=") + g_model_patch_spec->label);
+        } else {
+            log_message("[hd-models] Model archive incompatible or incomplete; original models selected");
+        }
+    }
+    if (!mounted) add(fst_off, root / "sys/fst.bin");
     std::sort(g_extents.begin(), g_extents.end(), [](auto& a, auto& b) { return a.offset < b.offset; });
     fprintf(stdout, "[ssne] disc: %zu extents mapped from %s\n", g_extents.size(), data_dir.c_str());
     return true;

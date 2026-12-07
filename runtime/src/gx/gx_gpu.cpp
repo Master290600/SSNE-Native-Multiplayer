@@ -14,11 +14,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "gx_gl.h"
+#include "gc/sha256.h"
+#include "hd_crosshair_atlas.h"
+#include "hd_frontend.h"
+#include "hd_texture_levels.h"
+#include "hd_hud_font.h"
+#include "hd_texture_upload_scale.h"
 #include "gx_gpu_frame.h"
 #include "ssne/movie_presentation.h"
 #include "gx_view_overlay.h"
@@ -417,8 +424,9 @@ void dump_depth(const std::string& tag) {
 // point-filtered textures, so screen effects and pixel-exact 2D art are unchanged.
 int g_aniso = 1, g_aniso_max = 1;
 
-GLuint sampler_for(uint32_t minf, bool mag_linear, uint32_t ws, uint32_t wt, int aniso = 1) {
-    uint32_t key = minf | uint32_t(mag_linear) << 3 | ws << 4 | wt << 6 | uint32_t(aniso) << 8;
+GLuint sampler_for(uint32_t minf, bool mag_linear, uint32_t ws, uint32_t wt, int aniso = 1, int max_lod = -1) {
+    uint32_t key = minf | uint32_t(mag_linear) << 3 | ws << 4 | wt << 6 | uint32_t(aniso) << 8 |
+                   uint32_t(max_lod + 1) << 20;
     auto it = g_samplers.find(key);
     if (it != g_samplers.end()) return it->second;
     static const GLenum wraps[3] = {CLAMP_TO_EDGE, REPEAT, MIRRORED_REPEAT};
@@ -437,6 +445,7 @@ GLuint sampler_for(uint32_t minf, bool mag_linear, uint32_t ws, uint32_t wt, int
     SamplerParameteri(smp, TEXTURE_MAG_FILTER, mag_linear ? LINEAR : NEAREST);
     SamplerParameteri(smp, TEXTURE_WRAP_S, GLint(wraps[ws]));
     SamplerParameteri(smp, TEXTURE_WRAP_T, GLint(wraps[wt]));
+    if (max_lod >= 0) SamplerParameteri(smp, TEXTURE_MAX_LOD, max_lod);
     if (aniso > 1 && SamplerParameterf) SamplerParameterf(smp, TEXTURE_MAX_ANISOTROPY, float(aniso));
     g_samplers[key] = smp;
     return smp;
@@ -474,8 +483,282 @@ void rt_release(const RT& r) {
 }
 
 // ------------------------------------------------------------------ textures
-struct GlTex { GLuint tex; uint64_t last_used; bool retained; };
+struct GlTex {
+    GLuint tex = 0;  // stock GL storage is materialized only for a stock draw or explicit preload
+    uint64_t last_used = 0;
+    bool retained = false;
+    GLuint replacement = 0;
+    bool owns_replacement = false;
+    bool checked = false;
+    bool menu_background = false;
+    int replacement_max_lod = -1;
+};
 std::unordered_map<uint64_t, GlTex> g_textures;     // decoded RAM textures by Texture::id
+
+struct HdTexture {
+    GLuint texture;
+    int extra_levels;
+    size_t mip_bytes;
+    bool a114_signed;
+    gx::hd::Image prompt_base;
+};
+std::atomic<bool> g_hd_requested{false};
+bool g_hd_enabled = false;
+std::filesystem::path g_hd_directory;
+gx::hd::Pack g_hd_pack;
+gx::hd::Levels g_hd_levels;
+std::mutex g_hd_level_mutex;
+std::atomic<bool> g_hd_level_pending{false};
+std::string g_hd_queued_level;
+std::string g_hd_level;
+std::unordered_map<std::string, HdTexture> g_hd_textures;
+GLuint g_hd_netricsa_background = 0;
+int g_hd_netricsa_background_extra_levels = 0;
+bool g_hd_netricsa_background_traced = false;
+
+// The same five authored sky faces use a negative V period in PAL Alevel9_4.
+// Pin these by their decoded PAL texture keys rather than replacing general GX wrap.
+constexpr const char* a9_sky_face_keys[] = {
+    "gx1_512x512_935465b26fe8adc8.tga", "gx1_512x512_6f4a54193126d413.tga",
+    "gx1_512x512_d7c56072deaa9b84.tga", "gx1_512x512_d3d12b77a3008616.tga",
+    "gx1_512x512_bceac47c10dc88ed.tga",
+};
+GLuint g_a94_sky_handles[std::size(a9_sky_face_keys)]{};
+bool g_a94_sky_resident = false;
+
+constexpr struct {
+    std::string_view key;
+    std::string_view rgba_sha256;
+    const char* plane;
+} a114_sky_faces[] = {
+    {"gx1_512x512_d6785b1e21530cc5.tga", "33cd0d494dc26464600425884799e50218ae5d1a37e3bc3dd2ff84dc9ad1671d", "z=-317"},
+    {"gx1_512x512_563813ec20801c32.tga", "41353af283142a3c00286b7aaae330060c0e8a5460b3afe917c31d5b9c5c1e55", "x=1885"},
+    {"gx1_512x512_bb3af7d50dd2abe3.tga", "f2035e4be25f96561186c03deb326806d79ddab30ee01d22d2548b4b58af7efd", "z=-67"},
+    {"gx1_512x512_866f329cbb86d3a0.tga", "83147901c5974107bab78768a19728ef10ece4d1214967735f9569599526a4cf", "x=1635"},
+    {"gx1_512x512_9f72d3919eb46259.tga", "be6322d21f024a98aafd3ed5f004bc0703df7683a2dd61e2196ee17223c57282", "y=256"},
+};
+std::array<GLuint, std::size(a114_sky_faces)> g_a114_handles{};
+bool g_a114_panorama_ready = false;
+std::atomic<bool> g_a114_capture_sky_raw{false};
+unsigned g_a114_observed_faces = 0;
+
+int a114_dependency(std::string_view key) {
+    for (size_t i = 0; i < std::size(a114_sky_faces); ++i) {
+        if (key == a114_sky_faces[i].key) return int(i);
+    }
+    return -1;
+}
+
+bool a114_asset_matches(int face, const gx::hd::Image& image) {
+    if (face < 0 || image.w != 1024 || image.h != 1024) return false;
+    gc::Sha256 digest;
+    digest.update(image.rgba.data(), image.rgba.size() * sizeof(uint32_t));
+    return gc::Sha256::hex(digest.finish()) == a114_sky_faces[face].rgba_sha256;
+}
+int g_hd_configured_scale = -1;
+
+int hd_upload_scale() {
+    if (g_hd_configured_scale >= 0) return g_hd_configured_scale;
+    static const int scale = [] {
+        const char* configured = std::getenv("SSNE_HD_TEXTURE_MAX_SCALE");
+        if (!configured) return 0;
+        const int parsed = gx::hd::parse_upload_scale(configured);
+        if (parsed >= 0) return parsed;
+        fprintf(stderr, "[hd-textures] invalid SSNE_HD_TEXTURE_MAX_SCALE; using full resolution\n");
+        return 0;
+    }();
+    return scale;
+}
+
+void update_hd_pack() {
+    const bool requested = g_hd_requested.load(std::memory_order_relaxed);
+    bool level_changed = false;
+    if (g_hd_level_pending.exchange(false)) {
+        const std::lock_guard lock(g_hd_level_mutex);
+        level_changed = g_hd_level != g_hd_queued_level;
+        g_hd_level = g_hd_queued_level;
+    }
+    const bool pack_changed = requested != g_hd_enabled;
+    if (!pack_changed && !(requested && level_changed)) return;
+    g_hd_enabled = requested;
+    // Invalidate before any deletions; recycled GL names cannot retain sky identity.
+    std::fill(std::begin(g_a94_sky_handles), std::end(g_a94_sky_handles), 0);
+    g_a94_sky_resident = false;
+    g_a114_handles = {};
+    g_a114_panorama_ready = false;
+    g_a114_capture_sky_raw.store(false, std::memory_order_relaxed);
+    g_a114_observed_faces = 0;
+    g_hd_netricsa_background = 0;
+    g_hd_netricsa_background_traced = false;
+    for (auto& [id, texture] : g_textures) {
+        if (texture.owns_replacement) sc_delete_texture(texture.replacement);
+        texture.replacement = 0;
+        texture.owns_replacement = false;
+        texture.replacement_max_lod = -1;
+        texture.checked = false;
+        texture.menu_background = false;
+    }
+    if (!requested) {
+        for (const auto& [name, texture] : g_hd_textures) sc_delete_texture(texture.texture);
+        g_hd_textures.clear();
+        return;
+    }
+
+    // Global and shared textures stay resident across level loads.
+    const auto start = std::chrono::steady_clock::now();
+    if (pack_changed) {
+        g_hd_pack.scan(g_hd_directory);
+        g_hd_levels.scan(g_hd_pack);
+    }
+    const int scale = hd_upload_scale();
+    const bool a114_dependencies = g_hd_level == "alevel11_4" && scale != 1 &&
+        std::all_of(std::begin(a114_sky_faces), std::end(a114_sky_faces),
+                    [](const auto& face) { return g_hd_pack.contains(std::string(face.key)); });
+    const auto included = [a114_dependencies](const std::string& key) {
+        return key == gx::hd::netricsa_background_key || g_hd_levels.includes(g_hd_level, key) ||
+               (a114_dependencies && a114_dependency(key) >= 0);
+    };
+    for (auto texture = g_hd_textures.begin(); texture != g_hd_textures.end();) {
+        if (included(texture->first)) {
+            ++texture;
+        } else {
+            sc_delete_texture(texture->second.texture);
+            texture = g_hd_textures.erase(texture);
+        }
+    }
+
+    size_t expected = 0, uploaded = 0, mip_bytes = 0;
+    for (const auto& [key, original] : g_hd_pack.entries()) {
+        if (!included(key)) continue;
+        ++expected;
+        if (const auto resident = g_hd_textures.find(key); resident != g_hd_textures.end()) {
+            mip_bytes += resident->second.mip_bytes;
+            continue;
+        }
+        gx::hd::Image image;
+        if (!gx::hd::load(g_hd_directory / key, original.w, original.h, image)) {
+            fprintf(stderr, "[hd-textures] rejected %s\n", key.c_str());
+            continue;
+        }
+        gx::hd::limit_upload_scale(image, original.w, original.h, scale);
+        if (key == gx::hd::hud_crosshair_key) gx::hd::clear_pal_uzi_gutter(image.rgba, image.w);
+        const GLuint texture = make_tex(image.w, image.h, RGBA8, RGBA, UNSIGNED_BYTE, image.rgba.data());
+        const int max_level = int(std::log2(std::max(image.w, image.h)));
+        TexParameteri(TEXTURE_2D, TEXTURE_MAX_LEVEL, max_level);
+        GenerateMipmap(TEXTURE_2D);
+        if (const auto error = GetError()) {
+            fprintf(stderr, "[hd-textures] upload failed for %s (0x%x)\n", key.c_str(), unsigned(error));
+            sc_delete_texture(texture);
+            continue;
+        }
+        const int extra = int(std::ceil(std::log2(double(image.w / original.w))));
+        const auto bytes = gx::hd::rgba8_mip_bytes(image.w, image.h);
+        const bool signed_face = a114_asset_matches(a114_dependency(key), image);
+        const bool prompt_atlas = gx::hd::has_repaintable_prompts(key);
+        g_hd_textures.emplace(key, HdTexture{texture, extra, bytes, signed_face,
+                                             prompt_atlas ? std::move(image) : gx::hd::Image{}});
+        mip_bytes += bytes;
+        ++uploaded;
+    }
+    if (const auto alternate = g_hd_textures.find(gx::hd::netricsa_background_key);
+        alternate != g_hd_textures.end()) {
+        g_hd_netricsa_background = alternate->second.texture;
+        g_hd_netricsa_background_extra_levels = alternate->second.extra_levels;
+    }
+    if (g_hd_level == "alevel9_4") {
+        for (size_t i = 0; i < std::size(a9_sky_face_keys); ++i) {
+            const auto face = g_hd_textures.find(a9_sky_face_keys[i]);
+            if (face == g_hd_textures.end()) continue;
+            g_a94_sky_handles[i] = face->second.texture;
+            g_a94_sky_resident |= face->second.texture != 0;
+        }
+    }
+    if (a114_dependencies) {
+        for (size_t i = 0; i < std::size(a114_sky_faces); ++i) {
+            const auto face = g_hd_textures.find(std::string(a114_sky_faces[i].key));
+            if (face != g_hd_textures.end() && face->second.a114_signed)
+                g_a114_handles[i] = face->second.texture;
+        }
+        g_a114_panorama_ready = std::all_of(g_a114_handles.begin(), g_a114_handles.end(),
+                                          [](GLuint texture) { return texture != 0; });
+        if (!g_a114_panorama_ready) {
+            g_a114_handles = {};
+            for (const auto& face : a114_sky_faces) {
+                const std::string key(face.key);
+                if (g_hd_levels.includes(g_hd_level, key)) continue;
+                const auto resident = g_hd_textures.find(key);
+                if (resident == g_hd_textures.end()) continue;
+                mip_bytes -= resident->second.mip_bytes;
+                sc_delete_texture(resident->second.texture);
+                g_hd_textures.erase(resident);
+            }
+        }
+    }
+    g_a114_capture_sky_raw.store(g_a114_panorama_ready, std::memory_order_relaxed);
+    if (uploaded) Finish();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    fprintf(stderr, "[hd-textures] preloaded %zu/%zu textures in %.1f ms (level=%s, uploaded=%zu)\n",
+            g_hd_textures.size(), expected, ms, g_hd_level.empty() ? "startup" : g_hd_level.c_str(), uploaded);
+    fprintf(stderr, "[hd-textures] resident RGBA8+mips estimate: %zu bytes (max_scale=%d)\n", mip_bytes, scale);
+}
+
+GLuint upload_hd_atlas_with_prompts(const Texture& texture, gx::hd::Image image) {
+    if (!paint_hd_prompts(texture, image.w, image.h, image.rgba)) return 0;
+    const auto uploaded = make_tex(image.w, image.h, RGBA8, RGBA, UNSIGNED_BYTE, image.rgba.data());
+    if (!GetError()) return uploaded;
+    sc_delete_texture(uploaded);
+    return 0;
+}
+
+GLuint hd_texture_for(const Texture& texture, GlTex& resident, int& max_lod, bool netricsa) {
+    if (!g_hd_enabled || !texture.pack_candidate) return 0;
+    if (!resident.checked) {
+        resident.checked = true;
+        if (g_hd_pack.might_match(texture.w, texture.h)) {
+            std::string key;
+            if (texture.pal_hud_crosshair) {
+                key = gx::hd::hud_crosshair_key;
+            } else if (texture.hd_prompt_key) {
+                key = texture.hd_prompt_key;
+            } else if (g_hd_pack.contains(gx::hd::frontend_sheet_key) &&
+                       gx::hd::is_pal_frontend_sheet(texture.w, texture.h, texture.rgba)) {
+                key = gx::hd::frontend_sheet_key;
+            } else {
+                key = gx::hd::filename(texture.w, texture.h, texture.rgba);
+            }
+            resident.menu_background = key == gx::hd::menu_background_key;
+            if (const auto found = g_hd_textures.find(key);
+                key != gx::hd::netricsa_background_key && found != g_hd_textures.end() &&
+                (!found->second.a114_signed || g_hd_levels.includes(g_hd_level, key))) {
+                resident.replacement = found->second.texture;
+                if (!texture.prompt_edits.empty() && !found->second.prompt_base.rgba.empty()) {
+                    if (const auto prompts = upload_hd_atlas_with_prompts(texture, found->second.prompt_base)) {
+                        resident.replacement = prompts;
+                        resident.owns_replacement = true;
+                    }
+                }
+                static const bool trace_matches = std::getenv("SSNE_TEST_HIDDEN") &&
+                    std::getenv("SSNE_HD_TEST_MATCH_LOG");
+                if (trace_matches && resident.replacement) fprintf(stderr, "[hd-textures] matched %s\n", key.c_str());
+                // The guest can sample the same atlas with different chain lengths.
+                resident.replacement_max_lod =
+                    texture.mips.empty() ? 0 : int(texture.mips.size()) + found->second.extra_levels;
+            }
+        }
+    }
+    if (netricsa && resident.menu_background && g_hd_netricsa_background) {
+        static const bool trace_matches = std::getenv("SSNE_TEST_HIDDEN") &&
+            std::getenv("SSNE_HD_TEST_MATCH_LOG");
+        if (trace_matches && !g_hd_netricsa_background_traced) {
+            fprintf(stderr, "[hd-textures] matched %s (NETRICSA background)\n", gx::hd::netricsa_background_key);
+            g_hd_netricsa_background_traced = true;
+        }
+        max_lod = texture.mips.empty() ? 0 : int(texture.mips.size()) + g_hd_netricsa_background_extra_levels;
+        return g_hd_netricsa_background;
+    }
+    max_lod = resident.replacement_max_lod;
+    return resident.replacement;
+}
 struct PooledTex { RT rt; uint64_t last_used; RT conv{}; int conv_fmt = -1; };
 // EFB copies by copy id: raw RGBA8 at internal res, plus (conv) the copy already encoded/decoded as the texture
 // format it is normally read as, made in the same pass (saves a full-size reinterpretation pass per copy).
@@ -554,7 +837,7 @@ GLuint efb_color_for_read(int x0, int y0, int x1, int y1) {
     return g_resolve_tex;
 }
 
-GLuint upload_ram_texture(const Texture& texture, bool retained) {
+void upload_ram_texture(const Texture& texture, GlTex& resident) {
     const char* prev_phase = g_phase;
     g_phase = "texture upload";
     const auto tex = make_tex(texture.w, texture.h, RGBA8, RGBA, UNSIGNED_BYTE, texture.rgba.data());
@@ -565,9 +848,8 @@ GLuint upload_ram_texture(const Texture& texture, bool retained) {
                        std::max(1, texture.h >> (k + 1)), 0, RGBA, UNSIGNED_BYTE, texture.mips[k].data());
         TexParameteri(TEXTURE_2D, TEXTURE_MAX_LEVEL, GLint(texture.mips.size()));
     }
-    g_textures[texture.id] = {tex, g_frame_no, retained};
+    resident.tex = tex;
     ++g_stats.uploads;
-    return tex;
 }
 
 bool trace_weapon_effects() {
@@ -578,9 +860,10 @@ bool trace_weapon_effects() {
 void preload_weapon_effects() {
     for (const auto& texture : gx::take_weapon_texture_preloads()) {
         if (!texture) continue;
-        const auto found = g_textures.find(texture->id);
-        if (found == g_textures.end()) upload_ram_texture(*texture, true);
-        else found->second.retained = true;
+        auto& resident = g_textures[texture->id];
+        resident.last_used = g_frame_no;
+        resident.retained = true;
+        if (!resident.tex) upload_ram_texture(*texture, resident);
         if (trace_weapon_effects())
             fprintf(stderr, "[weapon-preload] utc=%.6f stage=resident id=%llu size=%dx%d mips=%zu\n",
                 std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),
@@ -588,7 +871,8 @@ void preload_weapon_effects() {
     }
 }
 
-GLuint texture_for(const Texture* t) {
+GLuint texture_for(const Texture* t, int& max_lod, bool netricsa) {
+    max_lod = -1;
     if (!t || t->w == 0) return g_white;
     if (t->efb_copy >= 0) {
         uint64_t key = uint64_t(t->efb_copy) * 16 + t->tex_fmt;
@@ -654,21 +938,24 @@ GLuint texture_for(const Texture* t) {
         g_stats.uploads++;
         return slot.texture;
     }
-    auto it = g_textures.find(t->id);
-    if (it != g_textures.end()) { it->second.last_used = g_frame_no; return it->second.tex; }
-
-    const auto tex = upload_ram_texture(*t, false);
-    if (trace_weapon_effects() && t->w == t->h && (t->w == 32 || t->w == 128))
-        fprintf(stderr, "[weapon-preload] utc=%.6f stage=draw-upload id=%llu size=%dx%d mips=%zu\n",
-                std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),
-                (unsigned long long)t->id, t->w, t->h, t->mips.size());
-    return tex;
+    auto& resident = g_textures[t->id];
+    resident.last_used = g_frame_no;
+    if (const auto replacement = hd_texture_for(*t, resident, max_lod, netricsa)) return replacement;
+    if (!resident.tex) {
+        upload_ram_texture(*t, resident);
+        if (trace_weapon_effects() && t->w == t->h && (t->w == 32 || t->w == 128))
+            fprintf(stderr, "[weapon-preload] utc=%.6f stage=draw-upload id=%llu size=%dx%d mips=%zu\n",
+                    std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(),
+                    (unsigned long long)t->id, t->w, t->h, t->mips.size());
+    }
+    return resident.tex;
 }
 
 void evict() {
     for (auto it = g_textures.begin(); it != g_textures.end();) {
         if (!it->second.retained && g_frame_no - it->second.last_used > 600) {
-            sc_delete_texture(it->second.tex);
+            if (it->second.tex) sc_delete_texture(it->second.tex);
+            if (it->second.owns_replacement) sc_delete_texture(it->second.replacement);
             it = g_textures.erase(it);
         } else ++it;
     }
@@ -1716,7 +2003,242 @@ double flat_plane_depth(const GpuFrame& f, const GpuCmd& cmd, const GpuState& st
     return on_near ? zr[0] : on_far ? zr[1] : -1;
 }
 
-void run_draw(const GpuFrame& f, const GpuCmd& cmd) {
+struct A9SkyBounds {
+    float u_min = 1e6f, u_max = -1e6f, v_min = 1e6f, v_max = -1e6f;
+    unsigned corners = 0;
+    bool valid = false;
+};
+constexpr float a9_sky_epsilon = .001f;
+
+// Evaluate the actual first direct GPU texgen used by these draws, as gen_vs_tl does.
+// A changed texgen/source falls back to original addressing.
+A9SkyBounds a9_sky_bounds(const GpuFrame& f, const GpuCmd& cmd, const GpuVcfg& vc, const GpuXf& xf) {
+    A9SkyBounds bounds;
+    if (vc.mode != 1 || !vc.ntg || !cmd.vcount || cmd.vcount > 64 || !cmd.idx_count ||
+        size_t(cmd.idx_first) + cmd.idx_count > f.idx.size() ||
+        cmd.vtx_off + size_t(cmd.vcount) * cmd.stride > f.vtx.size()) return bounds;
+    const uint32_t tg = vc.tg[0], src = (tg >> 3) & 31;
+    if ((tg & 7) != 0 || src < 5 || src > 12) return bounds;
+    const auto layout = gpu_vtx_layout(vc.attrs);
+    const int offset = layout.tc[src - 5];
+    if (offset < 0 || unsigned(offset) + 8 > cmd.stride) return bounds;
+    const bool stq = tg & (1u << 8), normalize = tg & (1u << 10);
+    const auto row = [](const float* mat, int r, float s, float t, float q) {
+        mat += r * 4;
+        return mat[0] * s + mat[1] * t + mat[2] * q + mat[3];
+    };
+    for (uint32_t i = 0; i < cmd.idx_count; ++i) {
+        const uint32_t vertex = f.idx[cmd.idx_first + i];
+        if (vertex >= cmd.vcount) return {};
+        float uv[2];
+        memcpy(uv, f.vtx.data() + cmd.vtx_off + size_t(vertex) * cmd.stride + offset, sizeof uv);
+        float s = row(xf.tm[0], 0, uv[0], uv[1], 1.f);
+        float t = row(xf.tm[0], 1, uv[0], uv[1], 1.f);
+        float q = stq ? row(xf.tm[0], 2, uv[0], uv[1], 1.f) : 1.f;
+        if (vc.dual) {
+            if (normalize) {
+                const float length = std::sqrt(s * s + t * t + q * q);
+                if (length > 0) { s /= length; t /= length; q /= length; }
+            }
+            const float s2 = row(xf.pm[0], 0, s, t, q), t2 = row(xf.pm[0], 1, s, t, q);
+            q = stq ? row(xf.pm[0], 2, s, t, q) : 1.f;
+            s = s2; t = t2;
+        }
+        if (!std::isfinite(q) || std::abs(q) < 1e-6f) return {};
+        const float u = s / q, v = t / q;
+        if (!std::isfinite(u) || !std::isfinite(v)) return {};
+        bounds.u_min = std::min(bounds.u_min, u); bounds.u_max = std::max(bounds.u_max, u);
+        bounds.v_min = std::min(bounds.v_min, v); bounds.v_max = std::max(bounds.v_max, v);
+        const int col = std::abs(u) <= a9_sky_epsilon ? 0 : std::abs(u - 1.f) <= a9_sky_epsilon ? 1 : -1;
+        const int row = std::abs(v + 1.f) <= a9_sky_epsilon ? 0 : std::abs(v) <= a9_sky_epsilon ? 1 : -1;
+        if (col >= 0 && row >= 0) bounds.corners |= 1u << (row * 2 + col);
+    }
+    bounds.valid = true;
+    return bounds;
+}
+
+bool a94_sky_context(const GpuCmd& cmd, const GpuState& st, GLuint selected) {
+    const auto& c = st.cfg;
+    if (!selected || !cmd.zsnap || c.nind || c.su_s[0] != 512.f || c.su_t[0] != 512.f ||
+        c.wrap_s[0] != 1 || c.wrap_t[0] != 1 || !c.linear[0] || c.min_filter[0] != 4 ||
+        !c.stages || !c.st[0].tex_enabled) return false;
+    if (std::find(std::begin(g_a94_sky_handles), std::end(g_a94_sky_handles), selected) == std::end(g_a94_sky_handles))
+        return false;
+    for (int i = 0; i < c.stages; ++i) {
+        const auto& stage = c.st[i];
+        if (stage.ind || (stage.tex_enabled && (stage.texmap != 0 || stage.texcoord != 0))) return false;
+    }
+    return true;
+}
+
+bool a94_negative_sky_uv(const A9SkyBounds& uv) {
+    constexpr float epsilon = a9_sky_epsilon;
+    return uv.valid && uv.u_min >= -epsilon && uv.u_max <= 1.f + epsilon &&
+           uv.v_min >= -1.f - epsilon && uv.v_max <= epsilon && uv.v_min < -epsilon;
+}
+
+// The +Z HD key may be submitted with another primitive using the same sampler
+// and texture. Only separate an exact indexed corner quad from a mixed command.
+uint32_t a94_find_sky_quad(const GpuFrame& f, const GpuCmd& cmd, const GpuState& st) {
+    if (cmd.idx_count < 9 || cmd.idx_count > 192 || size_t(cmd.idx_first) + cmd.idx_count > f.idx.size())
+        return cmd.idx_count;
+    for (uint32_t offset = 0; offset + 6 <= cmd.idx_count; offset += 3) {
+        const uint32_t* index = f.idx.data() + cmd.idx_first + offset;
+        if (index[0] != index[3] || index[2] != index[4]) continue;
+        GpuCmd quad = cmd;
+        quad.idx_first += offset;
+        quad.idx_count = 6;
+        const auto bounds = a9_sky_bounds(f, quad, st.vcfg, st.xf);
+        if (bounds.corners == 0xf && a94_negative_sky_uv(bounds)) return offset;
+    }
+    return cmd.idx_count;
+}
+
+void a94_sky_normalize(const GpuVcfg& vc, GpuXf& xf) {
+    // Applying t' = t + q keeps interpolation and derivatives in the old period.
+    // The projected coordinate then becomes V+1 immediately before clamp.
+    float* matrix = vc.dual ? xf.pm[0] : xf.tm[0];
+    if (vc.tg[0] & (1u << 8)) {
+        for (int i = 0; i < 4; ++i) matrix[4 + i] += matrix[8 + i];
+    } else {
+        matrix[7] += 1.f;
+    }
+}
+
+
+constexpr int a114_detect = -2;
+constexpr int a114_stock = -1;
+constexpr int a114_signed_floor = 5;
+
+struct A114Quad {
+    unsigned xyz_corner[4];
+    float uv[4][2];
+};
+constexpr float a114_native_v_bias = 1.f / 2048.f;
+constexpr float a114_uv_epsilon = .0002f;
+constexpr A114Quad a114_quad(unsigned a, unsigned b, unsigned c, unsigned d) {
+    return {{a, b, c, d}, {{1.f, a114_native_v_bias}, {0.f, 0.f}, {0.f, -1.f}, {1.f, -1.f}}};
+}
+// World-corner number = x + 2*y + 4*z, with 0 for each minimum axis value.
+// The Clevel5 donors in this order correspond to z-min, x-max, z-max, x-min, cap.
+constexpr A114Quad a114_geometry[] = {
+    a114_quad(0, 1, 3, 2),
+    a114_quad(1, 5, 7, 3),
+    a114_quad(5, 4, 6, 7),
+    a114_quad(4, 0, 2, 6),
+    a114_quad(6, 2, 3, 7),
+    {{0, 4, 5, 1}, {{1.f, -1.8330078125f}, {1.f, -.16650390625f},
+                     {0.f, -.16650390625f}, {0.f, -1.8330078125f}}},
+};
+
+bool a114_matches_quad(const GpuFrame& f, const GpuCmd& cmd, const GpuState& st,
+                       uint32_t offset, const A114Quad& expected) {
+    const int raw_pos = gpu_vtx_layout(st.vcfg.attrs).rpos;
+    const size_t first = size_t(cmd.idx_first) + offset;
+    if (raw_pos < 0 || unsigned(raw_pos) + 12 > cmd.stride || offset + 6 > cmd.idx_count ||
+        first + 6 > f.idx.size() || cmd.vtx_off + size_t(cmd.vcount) * cmd.stride > f.vtx.size())
+        return false;
+    const uint32_t* indices = f.idx.data() + first;
+    if (indices[0] != indices[3] || indices[2] != indices[4]) return false;
+    constexpr unsigned locations[] = {0, 1, 2, 5};
+    GpuCmd one = cmd;
+    one.idx_count = 1;
+    for (unsigned i = 0; i < std::size(locations); ++i) {
+        const unsigned location = locations[i], vertex = indices[location];
+        if (vertex >= cmd.vcount) return false;
+        const auto corner = expected.xyz_corner[i];
+        float p[3];
+        memcpy(p, f.vtx.data() + cmd.vtx_off + size_t(vertex) * cmd.stride + raw_pos, sizeof p);
+        const float x = corner & 1 ? 1885.f : 1635.f;
+        const float y = corner & 2 ? 256.f : 106.f;
+        const float z = corner & 4 ? -67.f : -317.f;
+        if (!(std::abs(p[0] - x) <= .001f && std::abs(p[1] - y) <= .001f && std::abs(p[2] - z) <= .001f))
+            return false;
+        one.idx_first = uint32_t(first + location);
+        const auto uv = a9_sky_bounds(f, one, st.vcfg, st.xf);
+        if (!uv.valid || std::abs(uv.u_min - expected.uv[i][0]) > a114_uv_epsilon ||
+            std::abs(uv.v_min - expected.uv[i][1]) > a114_uv_epsilon) return false;
+    }
+    return true;
+}
+
+bool a114_draw_context(const GpuCmd& cmd, const GpuState& st, const Texture& texture) {
+    const auto& c = st.cfg;
+    if (!cmd.zsnap || !st.perspective || st.local_ui || st.vcfg.mode != 1 || st.vcfg.ntg != 1 ||
+        st.vcfg.tg[0] != 40 || !(st.vcfg.attrs & VA_RPOS) || texture.efb_copy >= 0 ||
+        c.nind || c.su_s[0] != float(texture.w) || c.su_t[0] != float(texture.h) ||
+        c.wrap_s[0] != 1 || c.wrap_t[0] != 1 || !c.linear[0] || !c.stages || !c.st[0].tex_enabled)
+        return false;
+    for (int i = 0; i < c.stages; ++i) {
+        const auto& stage = c.st[i];
+        if (stage.ind || (stage.tex_enabled && (stage.texmap != 0 || stage.texcoord != 0))) return false;
+    }
+    return true;
+}
+
+bool a114_expected_stock(const Texture& texture, bool cap) {
+    // Hash the two known original pixel arrays only after a signed geometry
+    // match, once per decoded Texture identity.
+    static std::array<std::pair<uint64_t, bool>, 2> known{};
+    auto& [id, valid] = known[cap];
+    if (id == texture.id && id != 0) return valid;
+    id = texture.id;
+    constexpr const char* signature[] = {
+        "gx1_256x256_9aeabf700384dbe4.tga", "gx1_256x256_d8e5181643fbc791.tga",
+    };
+    valid = gx::hd::filename(texture.w, texture.h, texture.rgba) == signature[cap];
+    return valid;
+}
+
+struct A114DrawGroup {
+    std::array<int, 3> face{};
+    unsigned count = 0;
+};
+
+A114DrawGroup a114_draw_group(const GpuFrame& f, const GpuCmd& cmd, const GpuState& st) {
+    const auto* texture = st.cfg.tex[0];
+    // The recorder checks the exact BP format before including raw positions.
+    // The regular RAM decoder does not populate Texture::tex_fmt.
+    if (!texture || !texture->pack_candidate) return {};
+    const bool white = texture->w == 2 && texture->h == 2;
+    const bool sky = texture->w == 256 && texture->h == 256;
+    if (!(white || sky) || !((cmd.idx_count == 6 && cmd.vcount == 4) ||
+                            (cmd.idx_count == 12 && cmd.vcount == 8) ||
+                            (cmd.idx_count == 18 && cmd.vcount == 12)) ||
+        !a114_draw_context(cmd, st, *texture)) return {};
+    const auto matches = [&](unsigned offset, int face) {
+        return a114_matches_quad(f, cmd, st, offset, a114_geometry[face]);
+    };
+    if (white && st.cfg.min_filter[0] == 4 && texture->rgba.size() == 4 &&
+        std::all_of(texture->rgba.begin(), texture->rgba.end(), [](uint32_t p) { return p == 0xffffffffu; })) {
+        if (cmd.idx_count == 12 && matches(0, a114_signed_floor) && matches(6, 2))
+            return {{a114_signed_floor, 2}, 2};
+        if (cmd.idx_count == 6 && matches(0, 2)) return {{2}, 1};
+        return {};
+    }
+    if (!sky || texture->rgba.size() != 256u * 256u || st.cfg.min_filter[0] != 6) return {};
+    if (cmd.idx_count == 18 && matches(0, 3) && matches(6, 0) && matches(12, 1) &&
+        a114_expected_stock(*texture, false)) return {{3, 0, 1}, 3};
+    if (cmd.idx_count != 6) return {};
+    for (int face : {0, 1, 3, 4}) {
+        if (matches(0, face) && a114_expected_stock(*texture, face == 4)) return {{face}, 1};
+    }
+    return {};
+}
+
+void a114_log_inherited_draw(int face) {
+    static const bool trace = std::getenv("SSNE_TEST_HIDDEN") && std::getenv("SSNE_HD_TEST_MATCH_LOG");
+    if (!trace || (g_a114_observed_faces & (1u << face))) return;
+    g_a114_observed_faces |= 1u << face;
+    if (face == a114_signed_floor) {
+        fprintf(stderr, "[hd-sky-a114] draw floor y=106 stock gx1_2x2_d6607508f5a1e855.tga\n");
+        return;
+    }
+    const auto& donor = a114_sky_faces[face];
+    fprintf(stderr, "[hd-sky-a114] draw %s inherited %s\n", donor.plane, donor.key.data());
+}
+
+void run_draw(const GpuFrame& f, const GpuCmd& cmd, int panorama = a114_detect, double split_plane = -1) {
     perf::detail::Scope draw_scope(perf::detail::DriverDraw);
     const GpuState& st = f.states[cmd.state];
     const DrawCfg& c = st.cfg;
@@ -1726,27 +2248,69 @@ void run_draw(const GpuFrame& f, const GpuCmd& cmd) {
     static const bool always_fragdepth = getenv("SSNE_GPU_ALWAYS_FRAGDEPTH") != nullptr;
     float zr[2];
     plane_depths(st, zr);
-    double flat_z = cmd.zsnap && !always_fragdepth ? flat_plane_depth(f, cmd, st, zr) : -1;
+    const double flat_z = panorama != a114_detect ? split_plane :
+        cmd.zsnap && !always_fragdepth ? flat_plane_depth(f, cmd, st, zr) : -1;
     Program* p;
     {
         perf::detail::Scope lookup_scope(perf::detail::ShaderLookup);
         p = program_for(c, ntex, (cmd.zsnap && flat_z < 0) || always_fragdepth, st.vcfg);
     }
     if (!p) return;
+    if (g_a114_panorama_ready && panorama == a114_detect && (p->used_texture_mask & 1u)) {
+        const auto group = a114_draw_group(f, cmd, st);
+        if (group.count > 1) {
+            GpuCmd part = cmd;
+            part.idx_count = 6;
+            for (unsigned i = 0; i < group.count; ++i, part.idx_first += 6)
+                run_draw(f, part, group.face[i], flat_z);
+            return;
+        }
+        if (group.count == 1) panorama = group.face[0];
+    }
+    const bool a114_inherited = panorama >= 0 && panorama < a114_signed_floor;
+    bool a94_sky_fixed = false;
     {
         perf::detail::Scope bindings_scope(perf::detail::TextureBindings);
         // Resolve all used textures before binding: reinterpretation passes change GL state.
         // The program key fixes texture usage. Unused units cannot be sampled by this program,
         // so leave their state alone rather than binding white and looking up eight samplers.
         GLuint tex[8];
+        int max_lod[8];
         for (int m = 0; m < 8; m++) {
-            if (g_legacy_texture_bindings) {
+            if (m == 0 && a114_inherited) {
+                tex[m] = g_a114_handles[panorama];
+                max_lod[m] = 0;
+            } else if (g_legacy_texture_bindings) {
                 bool used = false;
                 for (int s = 0; s < c.stages; s++) used |= c.st[s].tex_enabled && c.st[s].texmap == m;
                 for (int i = 0; i < c.nind; i++) used |= c.ind_map[i] == m;
-                tex[m] = used ? texture_for(c.tex[m]) : g_white;
+                max_lod[m] = -1;
+                tex[m] = used ? texture_for(c.tex[m], max_lod[m], st.netricsa) : g_white;
             } else if (p->used_texture_mask & (1u << m)) {
-                tex[m] = texture_for(c.tex[m]);
+                tex[m] = texture_for(c.tex[m], max_lod[m], st.netricsa);
+            }
+        }
+        if (panorama >= 0) a114_log_inherited_draw(panorama);
+        if (g_a94_sky_resident && (p->used_texture_mask & 1u) && a94_sky_context(cmd, st, tex[0])) {
+            a94_sky_fixed = a94_negative_sky_uv(a9_sky_bounds(f, cmd, st.vcfg, st.xf));
+            if (!a94_sky_fixed) {
+                const uint32_t quad = a94_find_sky_quad(f, cmd, st);
+                if (quad < cmd.idx_count) {
+                    GpuCmd part = cmd;
+                    if (quad) {
+                        part.idx_count = quad;
+                        run_draw(f, part);
+                    }
+                    part.idx_first = cmd.idx_first + quad;
+                    part.idx_count = 6;
+                    run_draw(f, part);
+                    if (quad + 6 < cmd.idx_count) {
+                        part.idx_first += 6;
+                        part.idx_count = cmd.idx_count - quad - 6;
+                        run_draw(f, part);
+                    }
+                    return;
+                }
             }
         }
         sc_program(p->prog);
@@ -1755,10 +2319,16 @@ void run_draw(const GpuFrame& f, const GpuCmd& cmd) {
             if (!g_legacy_texture_bindings && !(p->used_texture_mask & (1u << m))) continue;
             sc_texture(m, tex[m]);
             uint32_t ws = std::min<uint32_t>(c.wrap_s[m], 2), wt = std::min<uint32_t>(c.wrap_t[m], 2);
+            if ((a94_sky_fixed || a114_inherited) && m == 0) ws = wt = 0;
             const Texture* tx = c.tex[m];
             bool aniso_ok = g_aniso > 1 && tx && tx->efb_copy < 0 && !tx->mips.empty() && c.linear[m] &&
                             (c.min_filter[m] == 5 || c.min_filter[m] == 6);
-            sc_sampler(m, sampler_for(c.min_filter[m], c.linear[m], ws, wt, aniso_ok ? g_aniso : 1));
+            if (a114_inherited && m == 0) {
+                // The installed faces have exactly matching base-level boundaries.
+                sc_sampler(m, sampler_for(4, true, ws, wt));
+            } else {
+                sc_sampler(m, sampler_for(c.min_filter[m], c.linear[m], ws, wt, aniso_ok ? g_aniso : 1, max_lod[m]));
+            }
         }
     }
     bool first = !p->shadow;
@@ -1844,8 +2414,15 @@ void run_draw(const GpuFrame& f, const GpuCmd& cmd) {
     VertexAttribPointer(1, 4, UNSIGNED_BYTE, 1, stride, base + 16);
     VertexAttribPointer(2, 4, UNSIGNED_BYTE, 1, stride, base + 20);
     if (st.vcfg.mode == 1) {
-        if (changed_xf(sh.xf, st.xf, first)) {
-            const GpuXf& x = st.xf;
+        GpuXf adjusted_xf;
+        const GpuXf* draw_xf = &st.xf;
+        if (a94_sky_fixed || a114_inherited) {
+            adjusted_xf = st.xf;
+            a94_sky_normalize(st.vcfg, adjusted_xf);
+            draw_xf = &adjusted_xf;
+        }
+        if (changed_xf(sh.xf, *draw_xf, first)) {
+            const GpuXf& x = *draw_xf;
             if (p->u_tm >= 0) Uniform4fv(p->u_tm, 24, &x.tm[0][0]);
             if (p->u_pm >= 0) Uniform4fv(p->u_pm, 24, &x.pm[0][0]);
             if (p->u_mat >= 0) Uniform4fv(p->u_mat, 2, &x.mat[0][0]);
@@ -2326,6 +2903,7 @@ bool gpu_renderer_init(void* (*getproc)(const char*), int scale, std::string& er
     g_tq_ok = GenQueries && BeginQuery && EndQuery && GetQueryObjectiv && GetQueryObjectui64v;
     init_shader_cache();
     init_setups();
+    update_hd_pack();
     if (g_tq_ok) GenQueries(kTimerQueries, g_tq);
     sc_invalidate();
     create_efb();
@@ -2336,8 +2914,41 @@ bool gpu_renderer_init(void* (*getproc)(const char*), int scale, std::string& er
     return true;
 }
 
+void gx_set_hd_texture_directory(const std::string& directory) {
+    g_hd_directory = std::filesystem::u8path(directory);
+}
+
+bool gx_set_hd_texture_max_scale(const std::string& value) {
+    if (value.empty()) return false;
+    const int scale = gx::hd::parse_upload_scale(value);
+    if (scale < 0) return false;
+    g_hd_configured_scale = scale;
+    return true;
+}
+
+void gx_set_hd_textures(bool enabled) {
+    g_hd_requested.store(enabled, std::memory_order_relaxed);
+}
+
+namespace gx {
+bool gpu_capture_a114_sky_positions() {
+    return g_a114_capture_sky_raw.load(std::memory_order_relaxed);
+}
+} // namespace gx
+
+void gx_queue_hd_texture_level(const std::string& level) {
+    auto name = gx::hd::level_name(level);
+    if (name.empty()) return;
+    const std::lock_guard lock(g_hd_level_mutex);
+    if (g_hd_queued_level == name) return;
+    if (name != "alevel11_4") g_a114_capture_sky_raw.store(false, std::memory_order_relaxed);
+    g_hd_queued_level = std::move(name);
+    g_hd_level_pending = true;
+}
+
 bool gpu_renderer_run(int max_frames) {
     if (!g_ready) return false;
+    update_hd_pack();
     perf::detail::Frame presentation_frame(perf::detail::Presentation);
     poll_pending();
     preload_weapon_effects();

@@ -1,4 +1,5 @@
 #include "launcher_app.h"
+#include "hd_pack_install.h"
 
 #include <imgui.h>
 #include <SDL.h>
@@ -11,10 +12,12 @@
 
 #include "launcher_json.h"
 #include "gc/custom_levels.h"
+#include "gc/native_path.h"
 #include "gc/sha256.h"
 
 #include "gc/disc.h"
 #include "platform.h"
+#include "recomplauncher.h"
 #include "desktop_shortcut.h"
 #include "theme.h"
 
@@ -50,8 +53,10 @@ LauncherApp::LauncherApp(bool updated) {
     trace("executable directory");
     base_dir_ = platform::exe_dir();
     trace("update cleanup");
-    updater::cleanup(base_dir_);
-    {   // The launcher's name until 1.2 (a newer package unpacked over an older one leaves it behind)
+    const bool managed = launcher::recomplauncher_managed();
+    if (!managed) {
+        updater::cleanup(base_dir_);
+        // The launcher's name until 1.2 (a newer package unpacked over an older one leaves it behind)
         std::error_code ec;
 #ifdef _WIN32
         fs::remove(fs::u8path(base_dir_ + "/SillyReEncounter.exe"), ec);
@@ -92,13 +97,13 @@ LauncherApp::LauncherApp(bool updated) {
     trace("native target selection");
     refresh_target();
     trace("startup complete");
-    if (updated) {
+    if (updated && !managed) {
         message_ = std::string("Updated to SSNE-RECOOP-Native ") + updater::current_version() + ".";
         // A new build kit (engine update): rebuild the game right away, as Update Game would.
         if (cfg_.installed && kit_present_ && game_outdated()) start_install();
     }
 #ifdef _WIN32
-    if (cfg_.desktop_shortcut && game_ready()) {
+    if (!managed && cfg_.desktop_shortcut && game_ready()) {
         std::string error;
         if (!shortcut_for(kit_, base_dir_, error)) {
             message_ = "Could not create the desktop shortcut. " + error;
@@ -106,7 +111,7 @@ LauncherApp::LauncherApp(bool updated) {
         }
     }
 #endif
-    if (cfg_.check_updates && !getenv("SSNE_NO_UPDATE_CHECK"))
+    if (cfg_.check_updates && !managed && !getenv("SSNE_NO_UPDATE_CHECK"))
         update_check_ = std::thread([this] {
             std::string err;
             if (updater::check(update_, err)) update_found_ = true;
@@ -120,6 +125,7 @@ LauncherApp::~LauncherApp() {
 }
 
 void LauncherApp::start_update() {
+    if (launcher::recomplauncher_managed()) return;
     join_worker();
     update_prompt_ = false;
     cancel_ = false;
@@ -233,6 +239,22 @@ void LauncherApp::refresh_target(bool force_verify) {
 bool LauncherApp::game_built() const { return target_present_; }
 bool LauncherApp::game_outdated() const { return target_present_ && !target_ready_; }
 
+bool LauncherApp::hd_available() const {
+#ifdef _WIN32
+    return kit_present_ && (cfg_.game_id.empty() || cfg_.game_id == "G3BP9G");
+#else
+    return false;
+#endif
+}
+
+bool LauncherApp::has_hd_edition() const {
+    if (cfg_.hd_edition.size() != 32 || cfg_.hd_edition.find_first_not_of("0123456789abcdef") != std::string::npos)
+        return false;
+    std::error_code error;
+    const auto manifest = fs::u8path(base_dir_) / "TexturePacks" / "HD-Remaster" / cfg_.hd_edition / "SSNE-HD-PAL-manifest.json";
+    return fs::is_regular_file(gc::native_path(manifest), error);
+}
+
 void LauncherApp::start_install(bool auto_launch) {
     join_worker();
     const std::string path = cfg_.rom_path;
@@ -251,10 +273,11 @@ void LauncherApp::start_install(bool auto_launch) {
         build_step_.clear();
     }
     phase_ = extract ? Phase::Extracting : Phase::Building;
+    const bool include_hd = hd_available() && cfg_.game_id == "G3BP9G" && cfg_.include_hd_textures && !auto_launch;
     worker_ = std::thread([this, path, extract, auto_launch,
                            include_ps2 = cfg_.include_ps2_content && !cfg_.ps2_iso_path.empty(),
                            ps2_iso_path = cfg_.ps2_iso_path,
-                           shortcut = cfg_.desktop_shortcut] {
+                           shortcut = cfg_.desktop_shortcut && !launcher::recomplauncher_managed(), include_hd] {
         std::string err;
         bool ok = true;
         if (extract) {
@@ -286,16 +309,63 @@ void LauncherApp::start_install(bool auto_launch) {
 #ifdef _WIN32
         if (ok && shortcut) shortcut_for(selected, base_dir_, shortcut_error);
 #endif
+        std::string hd_message;
+        const bool hd_failed = ok && include_hd && !cancel_ && !install_hd(hd_message);
         {
             std::lock_guard<std::mutex> lk(mu_);
             message_ = ok ? "The game is ready."
                           : (cancel_ ? "Build cancelled. The previous game was kept." : "Building the game failed: " + err);
             if (!shortcut_error.empty())
                 message_ += " The desktop shortcut could not be created. " + shortcut_error;
-            message_is_error_ = !ok && !cancel_;
+            if (!hd_message.empty()) message_ += " " + hd_message;
+            message_is_error_ = (!ok || hd_failed) && !cancel_;
         }
         refresh_pending_ = true;
         launch_pending_ = ok && auto_launch;
+        phase_ = Phase::Idle;
+    });
+}
+
+bool LauncherApp::install_hd(std::string& message) {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        build_step_ = "Reading HD pack manifest";
+    }
+    prog_done_ = 0;
+    prog_total_ = 1000;
+    phase_ = Phase::DownloadingHD;
+    const auto manifest = hd_pack::manifest_url();
+    std::filesystem::path edition;
+    std::string error;
+    const bool installed = hd_pack::install(manifest, fs::u8path(base_dir_) / "TexturePacks" / "HD-Remaster",
+        platform::download, [this](const std::string& step, double fraction) {
+            std::lock_guard<std::mutex> lock(mu_);
+            build_step_ = step;
+            prog_done_ = uint64_t(std::clamp(fraction, 0.0, 1.0) * 1000);
+            return !cancel_.load();
+        }, edition, error);
+    if (installed) {
+        hd_edition_pending_ = edition.filename().string();
+        message = "HD textures are ready.";
+    } else {
+        message = cancel_ ? "HD download cancelled." : "HD textures could not be installed. " + error;
+    }
+    return installed;
+}
+
+void LauncherApp::start_hd_install() {
+    join_worker();
+    cancel_ = false;
+    phase_ = Phase::DownloadingHD;
+    worker_ = std::thread([this] {
+        std::string message;
+        const bool installed = install_hd(message);
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            message_ = std::move(message);
+            message_is_error_ = !installed && !cancel_;
+        }
+        refresh_pending_ = true;
         phase_ = Phase::Idle;
     });
 }
@@ -312,6 +382,11 @@ void LauncherApp::launch_game() {
     }
     std::string exe = playable_executable(kit_, base_dir_);
     std::vector<std::string> args{"--data", data_dir_};
+    if (kit_.target == BuildTarget::NativeMultiplayer && hd_available() && cfg_.game_id == "G3BP9G" &&
+        cfg_.include_hd_textures && has_hd_edition()) {
+        args.insert(args.end(), {"--hd-remaster", cfg_.hd_edition});
+        if (cfg_.hd_memory_saver) args.insert(args.end(), {"--hd-texture-max-scale", "2"});
+    }
     if (cfg_.fullscreen) args.push_back("--fullscreen");
     if (kit_.target == BuildTarget::NativeMultiplayer) {
         join_worker();
@@ -359,10 +434,14 @@ void LauncherApp::launch_game() {
 bool LauncherApp::item_enabled(int item) const {
     bool idle = phase_ == Phase::Idle;
     switch (item) {
+    case ITEM_HD: return idle && hd_available();
+    case ITEM_HD_MEMORY: return idle && hd_available() && cfg_.include_hd_textures;
+    case ITEM_HD_INSTALL:
+        return idle && hd_available() && cfg_.installed && cfg_.game_id == "G3BP9G" && cfg_.include_hd_textures;
 #ifdef _WIN32
     case ITEM_PS2: case ITEM_PS2_DISC:
         return idle && kit_present_ && (cfg_.game_id.empty() || cfg_.game_id == "G3BP9G" || kit_.target == BuildTarget::NativeMultiplayer);
-    case ITEM_SHORTCUT: return idle;
+    case ITEM_SHORTCUT: return idle && !launcher::recomplauncher_managed();
 #else
     case ITEM_PS2: case ITEM_PS2_DISC: case ITEM_SHORTCUT: return false;
 #endif
@@ -389,6 +468,9 @@ void LauncherApp::activate(int item) {
     case ITEM_PLAY: launch_game(); break;
     case ITEM_DISC: browse(); break;
     case ITEM_INSTALL: start_install(); break;
+    case ITEM_HD: cfg_.include_hd_textures = !cfg_.include_hd_textures; cfg_.save(config_path_); break;
+    case ITEM_HD_MEMORY: cfg_.hd_memory_saver = !cfg_.hd_memory_saver; cfg_.save(config_path_); break;
+    case ITEM_HD_INSTALL: start_hd_install(); break;
 #ifdef _WIN32
     case ITEM_PS2:
         if(cfg_.ps2_iso_path.empty()){activate(ITEM_PS2_DISC);break;}
@@ -430,6 +512,11 @@ void LauncherApp::frame() {
             cfg_.save(config_path_);
         }
         if (installed_pending_.exchange(false)) { cfg_.installed = true; cfg_.save(config_path_); }
+        if (!hd_edition_pending_.empty()) {
+            cfg_.hd_edition = std::move(hd_edition_pending_);
+            hd_edition_pending_.clear();
+            cfg_.save(config_path_);
+        }
         refresh_target();
         if (launch_pending_.exchange(false)) launch_game();
     }
@@ -629,7 +716,7 @@ void LauncherApp::draw_menu(ImVec2 p0, ImVec2 p1) {
 void LauncherApp::draw_progress() {
     float f = float(double(prog_done_.load()) / double(prog_total_.load()));
     std::string what = phase_ == Phase::Verifying ? "Checking disc" : "Copying the game files";
-    if (phase_ == Phase::Building || phase_ == Phase::Preparing) {
+    if (phase_ == Phase::Building || phase_ == Phase::Preparing || phase_ == Phase::DownloadingHD) {
         std::lock_guard<std::mutex> lk(mu_);
         what = build_step_.empty() ? "Building the game" : build_step_;
     }
@@ -711,6 +798,24 @@ void LauncherApp::draw_panel(ImVec2 p0, ImVec2 p1) {
         if (selected_ == item && !ImGui::IsItemVisible()) ImGui::SetScrollHereY();
         ImGui::EndDisabled();
     };
+    if (hd_available()) {
+        option(ITEM_HD, 110, "Download HD textures", cfg_.include_hd_textures);
+        if (cfg_.include_hd_textures) {
+            option(ITEM_HD_MEMORY, 112, "Limit HD texture resolution to 2x", cfg_.hd_memory_saver);
+            if (cfg_.installed && cfg_.game_id == "G3BP9G") {
+                const bool enabled = item_enabled(ITEM_HD_INSTALL);
+                const char* label = has_hd_edition() ? "Check HD pack update" : "Install HD textures";
+                ImGui::BeginDisabled(!enabled);
+                if (selected_ == ITEM_HD_INSTALL) ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+                const bool clicked = ImGui::Button(label);
+                if (selected_ == ITEM_HD_INSTALL) ImGui::PopStyleColor();
+                test_rows_.push_back({111, label, enabled, ImGui::GetItemRectMin(), ImGui::GetItemRectMax()});
+                if (clicked) { selected_ = ITEM_HD_INSTALL; activate(ITEM_HD_INSTALL); }
+                if (selected_ == ITEM_HD_INSTALL && !ImGui::IsItemVisible()) ImGui::SetScrollHereY();
+                ImGui::EndDisabled();
+            }
+        }
+    }
     const bool pal_options = cfg_.game_id.empty() || cfg_.game_id == "G3BP9G" || kit_.target == BuildTarget::NativeMultiplayer;
     if (pal_options && kit_present_) {
         option(ITEM_PS2, 101, "Include PS2 maps and skins", cfg_.include_ps2_content && !cfg_.ps2_iso_path.empty());
@@ -728,7 +833,8 @@ void LauncherApp::draw_panel(ImVec2 p0, ImVec2 p1) {
         }
         ImGui::EndDisabled();
     }
-    option(ITEM_SHORTCUT, 102, "Create desktop shortcut to game", cfg_.desktop_shortcut);
+    if (!launcher::recomplauncher_managed())
+        option(ITEM_SHORTCUT, 102, "Create desktop shortcut to game", cfg_.desktop_shortcut);
     ImGui::PopStyleVar(2);
 #endif
     bool ok;
@@ -739,6 +845,8 @@ void LauncherApp::draw_panel(ImVec2 p0, ImVec2 p1) {
     bool ready = game_ready();
     if (phase_ == Phase::Extracting) {
         ImGui::TextColored(kDim, "Step 1: copying the game's files out of your disc image...");
+        draw_progress();
+    } else if (phase_ == Phase::DownloadingHD) {
         draw_progress();
     } else if (phase_ == Phase::Preparing) {
         ImGui::TextColored(kDim, "Preparing the Custom Level category...");
@@ -765,12 +873,12 @@ void LauncherApp::draw_panel(ImVec2 p0, ImVec2 p1) {
     } else if (ok) {
         if (kit_present_ && kit_.toolchain_url.empty()) {
             ImGui::TextWrapped("Install Game copies the game's files out of your disc (about 1.3 GB), then builds the game "
-                               "on this PC with the %s compiler installed on this system. Nothing is downloaded.",
+                               "on this PC with the %s compiler installed on this system.",
                                kit_.toolchain_name.empty() ? "C++" : kit_.toolchain_name.c_str());
         } else if (kit_present_) {
             ImGui::TextWrapped("Install Game copies the game's files out of your disc (about 1.3 GB), then builds the game "
                                "on this PC. The first time it downloads the free %s compiler (about %d MB) from its "
-                               "official release. Nothing from the game is ever downloaded.",
+                               "official release.",
                                kit_.toolchain_name.c_str(), kit_.toolchain_size_mb);
         } else {
             ImGui::TextWrapped("Install Game copies the game's files (about 1.3 GB) out of the disc image into game_data "
@@ -833,7 +941,7 @@ void LauncherApp::draw_prompt_bar(ImVec2 p0, ImVec2 p1) {
 // Hidden, opt-in input tests report the same hit rectangles used by the real UI.
 void LauncherApp::save_test_state(const std::string& path, uint64_t sequence, uint64_t frame_number) {
     using launcher::JSONValue;
-    const char* phases[] = {"Idle", "Verifying", "Extracting", "Building", "Updating", "Preparing"};
+    const char* phases[] = {"Idle", "Verifying", "Extracting", "Building", "Updating", "Preparing", "DownloadingHD"};
     JSONValue::Array rows;
     for (const auto& r : test_rows_)
         rows.emplace_back(JSONValue::Object{{"id",r.id},{"label",r.label},{"enabled",r.enabled},
@@ -848,6 +956,9 @@ void LauncherApp::save_test_state(const std::string& path, uint64_t sequence, ui
         {"output_exe",kit_.play_exe(base_dir_)},{"build_output_exe",kit_.output_exe(base_dir_)},{"working_directory",kit_.working_directory(base_dir_)}});
     (*state.object())["editor_open"]=editor_open_;
     (*state.object())["include_ps2_content"]=cfg_.include_ps2_content;
+    (*state.object())["include_hd_textures"]=cfg_.include_hd_textures;
+    (*state.object())["hd_memory_saver"]=cfg_.hd_memory_saver;
+    (*state.object())["hd_edition"]=cfg_.hd_edition;
     (*state.object())["ps2_iso_selected"]=!cfg_.ps2_iso_path.empty();
     (*state.object())["desktop_shortcut"]=cfg_.desktop_shortcut;
     if (auto* window = SDL_GL_GetCurrentWindow()) {

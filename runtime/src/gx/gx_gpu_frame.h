@@ -57,6 +57,7 @@ inline GpuVtxLayout gpu_vtx_layout(uint32_t attrs) {
 struct GpuState {
     bool perspective = false, local_ui = false;
     bool canvas_fitted = false;  // clip X was already corrected while recording this UI draw
+    bool netricsa = false;  // recorded with the draw, even when presentation queues a frame
     DrawCfg cfg;       // TEV / blend / depth / scissor snapshot (padding zeroed: compared with memcmp)
     float vp[6];       // XF viewport: scale x, y, z, offset x, y, z
     uint32_t cull;     // GENMODE cull mode

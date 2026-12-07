@@ -87,8 +87,9 @@ uint32_t load_game(const std::string& data_dir, std::string& error) {
     // What the IPL + apploader leave in memory (YAGCD 4.2 "OS globals"):
     auto boot = slurp(data_dir + "/sys/boot.bin");
     auto bi2 = slurp(data_dir + "/sys/bi2.bin");
-    auto fst = slurp(data_dir + "/sys/fst.bin");
+    std::vector<uint8_t> fst;
     if(native_party_memory_size()>0x01800000 && (boot.size()<6 || memcmp(boot.data(),"G3BP9G",6))){error="More than four native players currently require the PAL game revision.";return 0;}
+    if (!disc_open(data_dir, fst, error)) return 0;
     if (boot.size() >= 0x20) memcpy(g_ram, boot.data(), 0x20);              // disc ID @ 0x80000000
     if (!fst.empty()) {
         uint32_t fst_addr = (guest_ram_end() - uint32_t(fst.size())) & ~31u;
@@ -104,7 +105,6 @@ uint32_t load_game(const std::string& data_dir, std::string& error) {
     mem_write32(0x800000CC, 0);                                              // TV mode: NTSC
     mem_write32(0x800030D8, 0);                                              // system time (low)
 
-    if (!disc_open(data_dir, error)) return 0;
     return dol.entry;
 }
 
@@ -173,6 +173,18 @@ void hle_OSReport(PPCContext& ctx) {
     while ((nl = pending.find('\n')) != std::string::npos) {
         std::string line = pending.substr(0, nl);
         pending.erase(0, nl + 1);
+        // The native importer announces the actual world load before it reads
+        // the archive. DVD reads alone also include level previews and probes.
+        constexpr std::string_view import_start = "------ >> IMPORT_Read_Old(";
+        std::string_view file(line);
+        if (file.starts_with(import_start) && file.ends_with(".ssw)")) {
+            file.remove_prefix(import_start.size());
+            if (file.starts_with("levels/") || file.starts_with("Levels/")) {
+                file.remove_prefix(7);
+                file.remove_suffix(5);
+                gx_queue_hd_texture_level(std::string(file));
+            }
+        }
         fprintf(stdout, "[game] %s\n", line.c_str());
         if (g_log_sink) g_log_sink(line.c_str());
     }
@@ -748,13 +760,14 @@ void install_vehicle_detector() {
 // ---- frame rate limit. The game measures real frame time (median of the last 5 frames, 8015544C) and
 // CcEngine::Flip waits for the next VI retrace when no retrace happened since the previous flip, capping it at
 // 59.94 fps. With a different limit that wait is skipped and frames are paced on the host clock instead
-// (frame_limiter_wait, called at each display copy). Gameplay uses the requested limit. The front end, pause
-// screen and cinematics contain animations authored in frames and keep their original pacing.
+// (frame_limiter_wait, called at each display copy). Gameplay and scripted views that advance by elapsed
+// time use the requested limit. The front end, pause screen and movies keep their original pacing.
 namespace {
 std::atomic<int> g_frame_limit{60};
 int effective_frame_limit() {
     int lim = g_frame_limit.load();
     if (lim > 0 && lim <= 60) return lim;
+    if (native_cutscene_presenting() && !native_movie_presenting()) return lim;
     const bool driving=g_netplay_active ? player_in_vehicle() :
         (!g_vehicle_presentation_blocked && g_vehicle_input.any(now_ms()));
     return driving || !mouse_aim_available() || mouse_aim_active() ? lim : 60;
@@ -2834,6 +2847,7 @@ void hle_flip(PPCContext& ctx) {
     savestate_checkpoint_probe(ctx);
     if(!g_netplay_active)savestate_safe_point(ctx);
     ssne_call_original(ctx, g_ver->flip, g_orig_flip);
+    trace_native_cutscene_frame();
     if(g_loading_flip_pending) {
         gx_sync();
         g_loading_flip_pending = false;

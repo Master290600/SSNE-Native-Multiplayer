@@ -15,6 +15,10 @@ struct MenuInfo {
     bool network = false, network_host = false;
     void (*bot_controls)() = nullptr;
     bool gpu_active = false;        // GPU renderer running (resolution slider available)
+    bool hd_pack_available = false;
+    bool hd_model_choices_available = false;
+    bool hd_weapon_models_active = false;
+    bool hd_hands_active = false;
     std::string renderer_info;      // e.g. "NVIDIA GeForce RTX 4060 ..."
     int out_w = 0, out_h = 0;       // current GPU output size
     int current_scale = 0;          // internal resolution in use (with automatic resolution: what it picked)

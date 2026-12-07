@@ -8,6 +8,8 @@
 #include <unordered_map>
 
 #include "gx_internal.h"
+#include "hd_crosshair_atlas.h"
+#include "hd_hud_font.h"
 #include "ssne/gx_gpu.h"
 #include "ssne/movie_presentation.h"
 #include "ssne/ppc_context.h"
@@ -233,17 +235,15 @@ void clear_uzi_crosshair_gutter(Texture& texture, const Source& source, uint32_t
     if (fmt != 14 || texture.w != 256 || texture.h != 256 || source.h(0) != 0x42a7 ||
         full_texture_hash(source, 32768) != 0x87a8102f73618916ull) return;
 
-    constexpr int last = 65;
-    for (int i = 0; i <= last; ++i) {
-        texture.rgba[i] = texture.rgba[last * texture.w + i] = 0;
-        texture.rgba[i * texture.w] = texture.rgba[i * texture.w + last] = 0;
-    }
+    texture.pal_hud_crosshair = true;
+    hd::clear_pal_uzi_gutter(texture.rgba, texture.w);
 }
 
 void decode_texture(Texture& texture, const Source& source, uint32_t fmt, int w, int h,
                     uint32_t tlut, int levels) {
     texture.w = w;
     texture.h = h;
+    texture.pack_candidate = true;
     decode(source, fmt, w, h, tlut, texture.rgba);
     clear_uzi_crosshair_gutter(texture, source, fmt);
     auto offset = data_size(fmt, w, h);
@@ -421,9 +421,11 @@ const Texture* get_texture(int map) {
             t->id = g_next_tex_id.fetch_add(1, std::memory_order_relaxed) |
                     (streaming ? movie_presentation::streaming_texture_bit : 0);
             decode_texture(*t, src, fmt, w, h, tlut, levels);
+            if (decoder_buffer) t->pack_candidate = false;
             counters.textures_decoded++;
         }
         if (prompt_candidate_size(w, h) && levels == 0) {
+            if (t->pack_candidate) t->hd_prompt_key = hd::pal_prompt_atlas_key(w, h, t->rgba);
             key.variant = prompt_apply(*t, key.sample);
         }
         it = cache.insert_or_assign(key, std::move(t)).first;

@@ -1,7 +1,7 @@
 // Button prompts: the game draws its controller buttons (A, B, X, Y, Z, L, R) as glyphs of its two text fonts
 // (512x256 texture atlases). When the player uses another controller (or the keyboard and mouse), the port asks for
-// those glyphs to be replaced with the matching Xbox / PlayStation buttons, keycaps or mouse buttons: the atlas is recognized when it is decoded and the glyph
-// rectangles are repainted with the icons from prompt_icons.inc (tools/make_prompt_icons.py).
+// those glyphs to be replaced with matching controller buttons, keycaps or mouse buttons. Keep the low-resolution
+// repaint for the stock renderer. The HD renderer uses the same slot and draw list with the original icon art.
 //
 // GameCube A can stand for two pad buttons (with the Xbox layout, the jump button also selects in menus and X is
 // "use" in gameplay), so there is one map for menus/cutscenes and one for player control; the atlas is decoded
@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <unordered_set>
 
 #include "gx_internal.h"
@@ -42,11 +43,24 @@ const Layout kLayouts[3] = {
     // front-end sprite sheet (menu button bar)
 };
 
+void remember_hd_prompt(Texture& texture, int button, PromptRect glyph, int icon, int height,
+                        std::string label = {}) {
+    if (!texture.hd_prompt_key) return;
+    // The full GUI patches have antialiasing and glow outside the physical button glyph.
+    constexpr PromptRect gui_cells[] = {
+        {46, 16, 32, 29}, {78, 15, 32, 30}, {0, 45, 32, 32}, {68, 45, 32, 32},
+        {0, 17, 46, 22}, {32, 46, 32, 32}, {}, {},
+    };
+    const auto background = texture.w == 256 && button >= 0 && button < ssne::GLYPH_COUNT &&
+        gui_cells[button].w ? gui_cells[button] : glyph;
+    texture.prompt_edits.push_back({glyph, background, button, icon, height, std::move(label)});
+}
+
 std::mutex g_mutex;
 uint8_t g_map[2][7] = {};        // [0] menus / cutscenes, [1] player control; 0 = GameCube glyph
+ssne::HdPromptBindings g_hd_bindings[2];
 std::atomic<uint32_t> g_generation{0};
 std::atomic<bool> g_active{false};
-std::atomic<bool> g_maps_differ{false};
 std::unordered_set<uint32_t> g_atlas_samples;  // fingerprints of atlases seen (game thread only)
 
 bool is_green(uint32_t c) { int r = c & 255, g = (c >> 8) & 255, b = (c >> 16) & 255, a = c >> 24; return a > 200 && g > r + 60 && g > b + 30; }
@@ -115,6 +129,27 @@ void paint(std::vector<uint32_t>& px, int stride, const Rect& r, int id, int hei
         }
 }
 
+#include "hd_prompt_art.inc"
+
+constexpr int gameplay_buttons[]{ssne::GLYPH_A, ssne::GLYPH_B, ssne::GLYPH_X, ssne::GLYPH_Y,
+                                 ssne::GLYPH_Z, ssne::GLYPH_L, ssne::GLYPH_R};
+
+int legacy_icon(ssne::GlyphShape shape) {
+    using Shape = ssne::GlyphShape;
+    switch (shape) {
+    case Shape::MouseLeft: return ssne::MS_LEFT;
+    case Shape::MouseRight: return ssne::MS_RIGHT;
+    case Shape::MouseMiddle: return ssne::MS_MIDDLE;
+    case Shape::WheelUp: return ssne::MS_WHEEL_UP;
+    case Shape::WheelDown: return ssne::MS_WHEEL_DOWN;
+    case Shape::Cross: return ssne::PS_CROSS;
+    case Shape::Circle: return ssne::PS_CIRCLE;
+    case Shape::Square: return ssne::PS_SQUARE;
+    case Shape::Triangle: return ssne::PS_TRIANGLE;
+    default: return 0;
+    }
+}
+
 int current_map() { return ssne::player_control_active() && !ssne::local_pause_menu_open() ? 1 : 0; }
 uint32_t generation() { return g_generation.load()+uint32_t(ssne::input_glyph_config()->revision); }
 
@@ -123,6 +158,38 @@ uint32_t generation() { return g_generation.load()+uint32_t(ssne::input_glyph_co
 uint32_t prompt_variant(uint32_t sample) {
     if ((!g_active.load() && !ssne::input_glyph_config()->enabled) || !g_atlas_samples.count(sample)) return 0;
     return (generation() << 1 | uint32_t(current_map())) + 1;
+}
+
+bool paint_hd_prompts(const Texture& source, int width, int height, std::vector<uint32_t>& pixels) {
+    if (source.w <= 0 || source.h <= 0 || pixels.size() != size_t(width) * height) return false;
+    const int scale = width / source.w;
+    if (scale < 1 || width != source.w * scale || height != source.h * scale) return false;
+    auto inside = [width, height](const Rect& r) {
+        return r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0 && r.x + r.w <= width && r.y + r.h <= height;
+    };
+    for (const auto& edit : source.prompt_edits) {
+        if (!inside(scale_rect(edit.glyph, scale)) || !inside(scale_rect(edit.background, scale))) return false;
+    }
+    for (const auto& edit : source.prompt_edits) {
+        const auto rect = scale_rect(edit.background, scale);
+        for (int y = rect.y; y < rect.y + rect.h; ++y)
+            std::fill_n(pixels.data() + size_t(y) * width + rect.x, rect.w, 0);
+    }
+    static const bool trace = std::getenv("SSNE_TEST_HIDDEN") && std::getenv("SSNE_HD_TEST_MATCH_LOG");
+    for (const auto& edit : source.prompt_edits) {
+        const auto cell = scale_rect(edit.glyph, scale);
+        const auto icon_height = edit.icon_height * scale;
+        if (!edit.label.empty()) {
+            paint_keycap(pixels, width, cell, scale, icon_height, edit.label);
+        } else if (edit.icon > 0 && edit.icon < kIconCount) {
+            paint_prebuilt(pixels, width, cell, kPromptIcons[edit.icon], icon_height);
+        } else {
+            paint_gamecube(pixels, width, cell, scale, edit.button);
+        }
+        if (trace) std::fprintf(stderr, "[hd-prompts] %s scale=%d button=%d icon=%d label=%s\n",
+                                source.hd_prompt_key, scale, edit.button, edit.icon, edit.label.c_str());
+    }
+    return true;
 }
 
 uint32_t prompt_apply(Texture& t, uint32_t sample) {
@@ -134,44 +201,68 @@ uint32_t prompt_apply(Texture& t, uint32_t sample) {
     auto patches=ssne::find_input_glyphs(t.w,t.h,t.rgba);
     if (layout < 0 && patches.empty()) return 0;
     g_atlas_samples.insert(sample);
-    if (!g_active.load() && !keyboard->enabled) return 0;
     int m = current_map();
     if(keyboard->enabled){
         if(layout>=0){
             // Known full atlas layout also includes the faint glyph outline.
             patches.erase(std::remove_if(patches.begin(),patches.end(),[](const auto& p){return p.button!=ssne::GLYPH_START;}),patches.end());
-            constexpr int buttons[]{ssne::GLYPH_A,ssne::GLYPH_B,ssne::GLYPH_X,ssne::GLYPH_Y,ssne::GLYPH_Z,ssne::GLYPH_L,ssne::GLYPH_R};
-            for(unsigned i=0;i<7;++i){const auto& r=kLayouts[layout].slot[i];if(r.w)patches.push_back({buttons[i],r.x,r.y,r.w,r.h});}
+            for(unsigned i=0;i<7;++i){const auto& r=kLayouts[layout].slot[i];if(r.w)patches.push_back({gameplay_buttons[i],r.x,r.y,r.w,r.h});}
         }
         auto config=*keyboard;if(!m && config.separate_menu)config.buttons=config.menu_buttons;
         ssne::render_input_glyphs(t.w,t.h,t.rgba,patches,config);
+        for (const auto& r : patches) {
+            const auto& binding = config.buttons[r.button];
+            const int icon = legacy_icon(binding.shape);
+            remember_hd_prompt(t, r.button, {r.x, r.y, r.w, r.h}, icon,
+                               layout >= 0 ? kLayouts[layout].icon_h : r.h,
+                               icon ? std::string{} : binding.label);
+        }
         return ((g_generation.load()+uint32_t(keyboard->revision))<<1 | uint32_t(m))+1;
     }
     if(layout<0)return 0;
     uint8_t map[7];
     uint32_t gen;
+    bool active;
+    ssne::HdPromptBindings overrides;
     {
         std::lock_guard<std::mutex> lk(g_mutex);
         memcpy(map, g_map[m], 7);
+        overrides = g_hd_bindings[m];
         gen = generation();
+        active = g_active.load();
     }
-    for (int s = 0; s < 7; s++)
-        if (map[s] && kLayouts[layout].slot[s].w) paint(t.rgba, t.w, kLayouts[layout].slot[s], map[s], kLayouts[layout].icon_h);
-    return (gen << 1 | uint32_t(m)) + 1;
+    const int icon_height = kLayouts[layout].icon_h;
+    for (int s = 0; s < 7; s++) {
+        const auto& r = kLayouts[layout].slot[s];
+        if (!r.w) continue;
+        if (map[s]) paint(t.rgba, t.w, r, map[s], icon_height);
+        remember_hd_prompt(t, gameplay_buttons[s], {r.x, r.y, r.w, r.h}, map[s], icon_height,
+                           std::move(overrides.labels[s]));
+    }
+    for (const auto& r : patches)
+        if (r.button == ssne::GLYPH_START)
+            remember_hd_prompt(t, r.button, {r.x, r.y, r.w, r.h}, overrides.start_icon, icon_height,
+                               overrides.start_label);
+    return active ? (gen << 1 | uint32_t(m)) + 1 : 0;
 }
 
 } // namespace ssne::gx
 
 namespace ssne {
-void set_button_prompts(const uint8_t menu[7], const uint8_t control[7]) {
+void set_button_prompts(const uint8_t menu[7], const uint8_t control[7],
+                        const HdPromptBindings& menu_hd, const HdPromptBindings& control_hd) {
     using namespace gx;
     std::lock_guard<std::mutex> lk(g_mutex);
-    bool active = false, differ = false;
-    for (int s = 0; s < 7; s++) { active |= menu[s] || control[s]; differ |= menu[s] != control[s]; }
-    if (!memcmp(g_map[0], menu, 7) && !memcmp(g_map[1], control, 7)) return;
+    if (!memcmp(g_map[0], menu, 7) && !memcmp(g_map[1], control, 7) &&
+        g_hd_bindings[0] == menu_hd && g_hd_bindings[1] == control_hd) return;
     memcpy(g_map[0], menu, 7);
     memcpy(g_map[1], control, 7);
-    g_maps_differ = differ;
+    g_hd_bindings[0] = menu_hd;
+    g_hd_bindings[1] = control_hd;
+    bool active = menu_hd.start_icon || control_hd.start_icon ||
+                  !menu_hd.start_label.empty() || !control_hd.start_label.empty();
+    for (int s = 0; s < 7; ++s)
+        active |= menu[s] || control[s] || !menu_hd.labels[s].empty() || !control_hd.labels[s].empty();
     g_active = active;
     g_generation++;
 }

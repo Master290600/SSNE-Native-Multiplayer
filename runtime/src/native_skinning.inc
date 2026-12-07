@@ -22,6 +22,35 @@ float madd(float a,float b,float c){return float(double(a)*b+c);}
 float add(float a,float b){return float(double(a)+b);}
 void poll(PPCContext& ctx){SSNE_POLL();}
 
+bool is_hd_colt_hands(const PPCContext& c) {
+    if (!ram(c.r[3], 16)) return false;
+    const auto model = mem_read32(c.r[3] + 12);
+    if (!ram(model, 0x34)) return false;
+    const auto positions = mem_read32(model + 0x1C);
+    const auto normals = mem_read32(model + 0x20);
+    if (!ram(positions, 16) || !ram(normals, 16) ||
+        mem_read32(positions + 12) != 12 || mem_read32(normals + 12) != 12) return false;
+
+    // The verified PAL Data/Hands archives preserve the Desert Hawk skeleton.
+    // Match the source array layouts of both shipped HD-hand revisions, including
+    // the extended reload arm. The stock and HD-weapons-only layouts differ.
+    const auto vertex_count = mem_read32(positions + 8);
+    if (vertex_count != 4980 && vertex_count != 9332 &&
+        vertex_count != 9474 && vertex_count != 13826) return false;
+    if (mem_read32(normals + 8) != vertex_count + 402 ||
+        mem_read32(positions + 4) != vertex_count * 12 ||
+        mem_read32(normals + 4) != (vertex_count + 402) * 12) return false;
+
+    const auto first_bone = mem_read32(model + 0x30);
+    if (!ram(first_bone, 8)) return false;
+    const auto name = mem_read32(first_bone + 4);
+    constexpr char first_bone_name[] = "L_gun_ammo";
+    if (name < 0x80000000u || uint64_t(name) + sizeof(first_bone_name) > guest_ram_end()) return false;
+    for (unsigned i = 0; i < sizeof(first_bone_name); ++i)
+        if (mem_read8(name + i) != first_bone_name[i]) return false;
+    return true;
+}
+
 // Validate before the first write. Exotic overlapping buffers, non-F32 GQRs,
 // zero-count groups and out-of-range indices retain the translated path.
 bool supported(PPCContext& c) {
@@ -114,6 +143,14 @@ void hook(PPCContext& c){
     // This setting is for reproducible developer A/B runs, not a save option.
     static const bool enabled=[] {auto v=std::getenv("SSNE_NATIVE_SKINNING");return !v || std::strcmp(v,"0");}();
     poll(c);
+    if (is_hd_colt_hands(c)) {
+        // Queued indexed draws can still read the previous hand pose. Drain
+        // them before either skinning implementation clears or reuses its arrays.
+        gx_sync();
+        static const bool trace = std::getenv("SSNE_TEST_HIDDEN") && std::getenv("SSNE_TEST_COLT_SKIN_FENCE_TRACE");
+        static unsigned samples = 0;
+        if (trace && samples++ < 8) log_message("[hd-colt-hands] fenced queued GX reads before skinning");
+    }
     if(!enabled || !supported(c)){ssne_call_original(c,address,original);return;}
     kernel(c);
 }

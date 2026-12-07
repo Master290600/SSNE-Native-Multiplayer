@@ -1,0 +1,104 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "repo": "Master290600/SSNE-Native-Multiplayer",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "European GameCube disc image (G3BP9G, revision 0)",
+      "formats": [{ "type": "file", "extensions": ["iso", "gcm", "rvz", "wia", "gcz", "ciso"] }],
+      "check": { "ids": ["G3BP9G"] }
+    },
+    {
+      "id": "dlc1",
+      "role": "dlc",
+      "optional": true,
+      "label": "European PS2 disc image (SLES-52450)",
+      "help": "Adds multiplayer maps and player skins in the Windows multiplayer build.",
+      "formats": [{ "type": "file", "extensions": ["iso"] }],
+      "check": { "iso9660": "SLES_524.50" }
+    }
+  ],
+  "start": {
+    "program": ["SSNE-RECOOP-Native", "SSNE-RECOOP-Native.exe"],
+    "args": ["--play"]
+  },
+  "prepare": {
+    "program": ["SSNE-RECOOP-Native", "SSNE-RECOOP-Native.exe"],
+    "args": ["--prepare", "--game={input:game}", "--ps2-iso={input:dlc1}"],
+    "label": "Extract and build Serious Sam: Next Encounter",
+    "done": ["{data}/prepare.done", "{install}/game_data/sys/main.dol"],
+    "keeps_copy": true,
+    "options": [
+      {
+        "id": "download_toolchain",
+        "label": "Allow download of the Windows build compiler",
+        "note": "The pinned LLVM-MinGW compiler is downloaded once when it is missing, about 146 MB.",
+        "os": ["windows"],
+        "default": false,
+        "args": ["--download-toolchain"]
+      },
+      {
+        "id": "download_hd",
+        "label": "Download the optional PAL HD pack",
+        "note": "Adds HD textures, weapons, hands and interface art. About 3.2 GB to download.",
+        "os": ["windows"],
+        "default": false,
+        "args": ["--download-hd"]
+      }
+    ]
+  },
+  "config": [
+    { "id": "main", "format": "ini", "file": [{ "path": "{data}/settings.ini" }] }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Display mode",
+      "group": "Graphics",
+      "defaults": { "graphics/fullscreen": "0" },
+      "choices": [
+        { "label": "Windowed", "set": { "graphics/fullscreen": "0" } },
+        { "label": "Fullscreen", "set": { "graphics/fullscreen": "1" } }
+      ]
+    },
+    {
+      "id": "vsync",
+      "label": "Vertical sync",
+      "group": "Graphics",
+      "defaults": { "graphics/vsync": "0" },
+      "choices": [
+        { "label": "Off", "set": { "graphics/vsync": "0" } },
+        { "label": "On", "set": { "graphics/vsync": "1" } }
+      ]
+    },
+    {
+      "id": "game_language",
+      "label": "Game language",
+      "defaults": { "general/game_language": "-1" },
+      "choices": [
+        { "label": "Use saved game language", "set": { "general/game_language": "-1" } },
+        { "label": "English", "set": { "general/game_language": "0" } },
+        { "label": "Deutsch", "set": { "general/game_language": "1" } },
+        { "label": "Français", "set": { "general/game_language": "2" } }
+      ]
+    },
+    {
+      "id": "volume",
+      "label": "Master volume",
+      "group": "Audio",
+      "defaults": { "audio/volume": "100" },
+      "slider": { "key": "audio/volume", "min": 0, "max": 200, "step": 1, "format": "%d" }
+    }
+  ],
+  "saves": ["{data}/saves", "{data}/states"],
+  "folders": {
+    "game": [{ "path": "{install}/game_data" }],
+    "logs": [{ "path": "{data}/logs" }],
+    "mods": [{ "path": "{install}/CustomLevels" }]
+  },
+  "actions": [
+    { "id": "mods", "label": "Open Custom Levels Folder", "open": "mods" }
+  ]
+}

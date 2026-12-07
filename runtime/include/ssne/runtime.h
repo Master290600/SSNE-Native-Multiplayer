@@ -140,7 +140,14 @@ enum PromptGlyph : uint8_t {
     PS_CROSS, PS_CIRCLE, PS_SQUARE, PS_TRIANGLE, PS_L1, PS_R1, PS_L2, PS_R2, PS_L3, PS_R3, PS_SHARE, PS_OPTIONS,
     MS_LEFT, MS_RIGHT, MS_MIDDLE, MS_WHEEL_UP, MS_WHEEL_DOWN, MS_BACK, MS_FORWARD,  // then the keyboard keycaps
 };
-void set_button_prompts(const uint8_t menu[7], const uint8_t control[7]);
+struct HdPromptBindings {
+    std::array<std::string, 7> labels; // Keys and buttons absent from the prebuilt icon set.
+    uint8_t start_icon = 0;
+    std::string start_label;
+    bool operator==(const HdPromptBindings&) const = default;
+};
+void set_button_prompts(const uint8_t menu[7], const uint8_t control[7],
+                        const HdPromptBindings& menu_hd = {}, const HdPromptBindings& control_hd = {});
 // Glyph id of the keycap for a key by its SDL scancode name ("E", "Space", "Escape", ...), 0 if there is none.
 uint8_t prompt_key_glyph(const char* sdl_scancode_name);
 float fov();

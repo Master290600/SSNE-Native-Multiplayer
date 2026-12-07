@@ -11,6 +11,7 @@
 #include "native_bootstrap.h"
 #include "native_replica.h"
 #include "native_lifecycle.h"
+#include "native_cutscene_presentation.h"
 #include <functional>
 #include <chrono>
 #include <deque>
@@ -158,8 +159,12 @@ private:
     uint64_t active_movie_sequence_=0;
     bool cutscene_skip_applied_=false;
     uint64_t cutscene_epoch_=0;
-    std::array<float,14> replica_cutscene_camera_{};
-    uint64_t replica_cutscene_id_=0,replica_cutscene_tick_=0;
+    NativeCutscenePresentation replica_cutscene_presentation_;
+    NativeCutsceneKey replica_cutscene_key_{};
+    NativeCutscenePresentation::Camera replica_cutscene_camera_{};
+    uint64_t replica_cutscene_tick_=0,replica_cutscene_blends_=0;
+    void clear_replica_cutscene();
+    void queue_replica_cutscene_camera(const WorldState&,double received);
     uint64_t replica_music_epoch_=0,replica_music_sequence_=0;
     uint64_t replica_speech_sequence_=0;
     uint64_t replica_speech_running_sequence_=0;

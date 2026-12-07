@@ -185,7 +185,8 @@ void Settings::reset_graphics() {
     hitmarker_opacity = 100;
     hitmarker_hit_rgb = kDefaultHitRgb;
     hitmarker_kill_rgb = kDefaultKillRgb;
-    renderer = "gpu"; scale = 0; aspect = 1; antialiasing = "off"; anisotropy = 1; fps_limit = 60; fov = 63; vsync = true; sync_display = true; gx_thread = true; gpu_vertex = true; hud_edges = true; side_fill = true; fullscreen = false; top_bar = 2; shader_notice = true;
+    renderer = "gpu"; scale = 0; aspect = 1; antialiasing = "off"; anisotropy = 1; fps_limit = 0; fov = 63; vsync = false; sync_display = true; gx_thread = true; gpu_vertex = true; hud_edges = true; side_fill = true; fullscreen = false; top_bar = 2; shader_notice = true;
+    hd_textures = hd_weapon_models = hd_hands = true;
 }
 
 void Settings::reset_audio() { volume = 100; music_volume = 100; sfx_volume = 100; muted = false; audio_hq = true; }
@@ -384,6 +385,9 @@ bool load_settings(Settings& s, const std::string& path) {
     get("fps_limit", s.fps_limit);
     get("fov", s.fov);
     get("vsync", s.vsync);
+    get("hd_textures", s.hd_textures);
+    get("hd_weapon_models", s.hd_weapon_models);
+    get("hd_hands", s.hd_hands);
     get("sync_to_display", s.sync_display);
     get("gx_thread", s.gx_thread);
     get("gpu_vertex", s.gpu_vertex);
@@ -614,9 +618,12 @@ bool save_settings(const Settings& s, const std::string& path) {
     o << "side_fill = " << (s.side_fill ? 1 : 0) << "    # 4:3 screens (menus) on a wider window: blurred picture at the sides (0 = black bars)\n";
     o << "antialiasing = " << s.antialiasing << "    # off, fxaa, msaa2, msaa4, msaa8, ssaa\n";
     o << "anisotropy = " << s.anisotropy << "    # anisotropic filtering: 1 (off), 2, 4, 8, 16\n";
-    o << "fps_limit = " << s.fps_limit << "    # 60 = original, 40-1000, 0 = unlimited (vsync)\n";
+    o << "fps_limit = " << s.fps_limit << "    # 60 = original, 40-1000, 0 = unlimited\n";
     o << "fov = " << s.fov << "    # gameplay vertical field of view in degrees, 63 = original\n";
     o << "vsync = " << (s.vsync ? 1 : 0) << "\n";
+    o << "hd_textures = " << (s.hd_textures ? 1 : 0) << "\n";
+    o << "hd_weapon_models = " << (s.hd_weapon_models ? 1 : 0) << "\n";
+    o << "hd_hands = " << (s.hd_hands ? 1 : 0) << "\n";
     o << "sync_to_display = " << (s.sync_display ? 1 : 0) << "    # 60 fps on a 60 Hz display: game ticks with the display\n";
     o << "gx_thread = " << (s.gx_thread ? 1 : 0) << "    # graphics commands on their own CPU thread (faster); 0 = on the game's thread (takes effect at start)\n";
     o << "gpu_vertex = " << (s.gpu_vertex ? 1 : 0) << "    # texture coordinates and lighting on the GPU (faster); 0 = on the CPU (takes effect at start)\n";

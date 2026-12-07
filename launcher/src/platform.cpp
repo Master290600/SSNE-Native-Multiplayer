@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cstdio>
@@ -52,6 +53,28 @@ std::string environment_utf8(const char* name) {
     value.resize(written);return narrow(value);
 #else
     const char* value=getenv(name);return value?value:"";
+#endif
+}
+
+ExclusiveFileLock::ExclusiveFileLock(const fs::path& path) {
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                                      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) handle_ = reinterpret_cast<std::intptr_t>(handle);
+#else
+    const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    if (::flock(fd, LOCK_EX | LOCK_NB) == 0) handle_ = fd;
+    else ::close(fd);
+#endif
+}
+
+ExclusiveFileLock::~ExclusiveFileLock() {
+    if (handle_ == -1) return;
+#ifdef _WIN32
+    CloseHandle(reinterpret_cast<HANDLE>(handle_));
+#else
+    ::close(static_cast<int>(handle_));
 #endif
 }
 
@@ -239,7 +262,7 @@ struct Process { HANDLE h = nullptr, job = nullptr; DWORD pid = 0; bool recorded
 
 
 Process* spawn(const std::vector<std::string>& argv, const std::string& cwd, const std::string& log_path,
-               std::string& error) {
+               std::string& error, ProcessPriority priority) {
     if (argv.empty()) { error="empty build command"; return nullptr; }
     std::wstring cmd;
     for (auto& a : argv) { if (!cmd.empty()) cmd += L' '; cmd += quote_arg(widen(a)); }
@@ -254,8 +277,10 @@ Process* spawn(const std::vector<std::string>& argv, const std::string& cwd, con
     si.hStdError = log;
     PROCESS_INFORMATION pi{};
     std::wstring wcwd = widen(cwd);
+    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    if (priority == ProcessPriority::Build) flags |= BELOW_NORMAL_PRIORITY_CLASS;
     BOOL ok = CreateProcessW(widen(argv[0]).c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS, nullptr, wcwd.c_str(), &si, &pi);
+                             flags, nullptr, wcwd.c_str(), &si, &pi);
     DWORD e = GetLastError();
     CloseHandle(log);
     if (!ok) { error = "cannot start " + argv[0] + " (error " + std::to_string(e) + ")"; return nullptr; }
@@ -347,7 +372,7 @@ bool download(const std::string& url, const std::string& path,
 struct Process { pid_t pid = -1; };
 
 Process* spawn(const std::vector<std::string>& argv, const std::string& cwd, const std::string& log_path,
-               std::string& error) {
+               std::string& error, ProcessPriority) {
     pid_t pid = fork();
     if (pid < 0) { error = "fork failed"; return nullptr; }
     if (pid == 0) {

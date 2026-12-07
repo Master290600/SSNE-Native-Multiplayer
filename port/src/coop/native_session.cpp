@@ -748,7 +748,7 @@ void NativeSession::tick(PPCContext& ctx,uint64_t tick) {
         // the first returning input can precede the client's non-AFK snapshot.
         if(client_afk_auto_aim_.actor)preferences[0]=uint8_t(client_afk_auto_aim_.saved_mode);
         for(unsigned i=0;i<preferences.size();++i)preference_bits|=uint64_t(preferences[i])<<(i*8);local_preferences_.store(preference_bits);
-        if(!status.connected || !state->revision || state->level.empty()){weapon_sounds_.clear();ssne::clear_native_cutscene_presentation();replica_cutscene_id_=0;std::string why;ssne::stop_native_replica_speech(ctx,why);ssne::stop_native_weapon_loops(ctx,why);stop_native_vehicle_audio(ctx,why);stop_native_brush_audio(ctx,why);return;}
+        if(!status.connected || !state->revision || state->level.empty()){weapon_sounds_.clear();clear_replica_cutscene();std::string why;ssne::stop_native_replica_speech(ctx,why);ssne::stop_native_weapon_loops(ctx,why);stop_native_vehicle_audio(ctx,why);stop_native_brush_audio(ctx,why);return;}
         if(!custom_content_ok(ctx,*state))return;
         capacity_=status.capacity;if(!configure_survival_session(state->mission))return;
         if(auto flags=state->mission.find("Session.Mods.Flags");flags!=state->mission.end())if(auto value=std::get_if<int64_t>(&flags->second)){const auto rate=state->mission.find("Session.Mods.FireMultiplier");if(rate!=state->mission.end())if(auto multiplier=std::get_if<float>(&rate->second))ssne::mod_shared_options(uint32_t(*value),*multiplier);}
@@ -789,7 +789,7 @@ void NativeSession::tick(PPCContext& ctx,uint64_t tick) {
                 if(!ssne::clear_native_replica_results(ctx,error) || !ssne::stop_native_weapon_loops(ctx,error) || !stop_native_vehicle_audio(ctx,error) || !stop_native_brush_audio(ctx,error)){report(error);return;}
                 weapon_sounds_.clear();weapon_sound_order_=0;replica_effect_time_={};replica_hud_clock_={};
                 if(!ssne::stop_native_replica_speech(ctx,error)){report(error);return;}
-                ssne::clear_native_cutscene_presentation();replica_cutscene_id_=0;
+                clear_replica_cutscene();
                 if(!queue_native_coop_presentation(ctx,presentation_scene,error)){report(error);return;}
                 report("authoritative presentation queued: scene="+std::to_string(presentation_scene)+" epoch="+std::to_string(state->epoch));
             }
@@ -823,7 +823,7 @@ void NativeSession::tick(PPCContext& ctx,uint64_t tick) {
                 const auto previous_native_epoch=scene==4?native_.capture(tick).epoch:0;
                 ssne::native_party_configure(state->mission.contains("Session.GameMode") && std::get<int64_t>(state->mission.at("Session.GameMode"))!=1?4:capacity_);
                 if(queue_native_coop_level(ctx,{state->level,setup,state->mission.contains("Session.GameMode")?uint32_t(std::get<int64_t>(state->mission.at("Session.GameMode"))):1u},error)) {
-                    ssne::clear_native_cutscene_presentation();replica_cutscene_id_=0;
+                    clear_replica_cutscene();
                     level_=state->level;loading_epoch_=state->epoch;level_loading_=true;loading_native_epoch_=previous_native_epoch;
                     client_ready_=false;last_revision_=0;replica_.reset();enemy_pose_expected_.clear();
                     report("authoritative level reload queued: "+level_+" epoch="+std::to_string(loading_epoch_)+" old_native_epoch="+std::to_string(loading_native_epoch_));
@@ -1361,17 +1361,56 @@ bool NativeSession::drain_weapon_sounds(PPCContext& context) {
     std::string why;if(!cues || !ssne::reconcile_native_weapon_cues(context,*cues,why)){report(why.empty()?"Missing authoritative weapon cue lifetimes":why);return false;}
     return true;
 }
+void NativeSession::clear_replica_cutscene() {
+    ssne::clear_native_cutscene_presentation();
+    replica_cutscene_presentation_.reset();
+    replica_cutscene_key_ = {};
+    replica_cutscene_tick_ = replica_cutscene_blends_ = 0;
+}
+void NativeSession::queue_replica_cutscene_camera(const WorldState& state,double received) {
+    if (state.epoch != replica_cutscene_key_.epoch) return;
+    const auto id = state.mission.find("Session.Cutscene.Id");
+    const auto clock = state.mission.find("Session.Motion.Time");
+    if (id == state.mission.end() || clock == state.mission.end() ||
+        uint64_t(std::get<int64_t>(id->second)) != replica_cutscene_key_.vote ||
+        uint32_t(std::get<int64_t>(state.mission.at("Session.Cutscene.Reference"))) != replica_cutscene_key_.reference) return;
+    const auto* host = std::get_if<float>(&clock->second);
+    if (!host) return;
+    const auto& values = std::get<std::vector<float>>(state.mission.at("Session.Cutscene.Camera"));
+    NativeCutscenePresentation::Camera camera;
+    std::copy(values.begin(),values.end(),camera.begin());
+    replica_cutscene_presentation_.push(replica_cutscene_key_,*host,received,camera);
+}
 void NativeSession::render_begin(PPCContext& render_context) {
-    if(client_ && custom_level_rejected_)return;
+    if(client_ && custom_level_rejected_){
+        if (replica_cutscene_key_.vote) clear_replica_cutscene();
+        return;
+    }
     if(!client_){begin_spectator_view(render_context);return;}
     NativeStageTimer timing("render_begin",log_);
     const auto status=client_->status();
-    if(!queued_ || level_loading_ || !status.connected || !presentation_applied_ || !ssne::replica_simulation() ||
-       mem_read32(ssne::game_address(0x802DB0E0))!=4 || ssne::native_cutscene_presenting() || ssne::native_movie_presenting() || ssne::native_replica_results_presenting()){
+    const bool gameplay_scene=queued_ && !level_loading_ && status.connected && presentation_applied_ &&
+        ssne::replica_simulation() && mem_read32(ssne::game_address(0x802DB0E0))==4;
+    const bool movie=ssne::native_movie_presenting(),results=ssne::native_replica_results_presenting();
+    if ((!gameplay_scene || movie || results) && replica_cutscene_key_.vote) clear_replica_cutscene();
+    const auto now=gameplay_scene?
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count():0.;
+    if (gameplay_scene && !movie && !results && replica_cutscene_key_.vote &&
+        presentation_applied_->epoch==replica_cutscene_key_.epoch && ssne::native_cutscene_presenting()) {
+        if (const auto view=replica_cutscene_presentation_.sample(replica_cutscene_key_,now);
+            view && view->camera!=replica_cutscene_camera_) {
+            const auto object=native_script_reference_address(replica_cutscene_key_.reference);
+            std::string error;
+            if (object && ssne::present_native_cutscene(render_context,*object,view->camera,error)) {
+                replica_cutscene_camera_=view->camera;
+                replica_cutscene_blends_+=view->interpolated;
+            } else if (object) report(error);
+        }
+    }
+    if(!gameplay_scene || ssne::native_cutscene_presenting() || movie || results){
         presentation_.reset();presentation_revision_=0;client_->clear_predicted_look();
         local_movement_.reset();return;
     }
-    const auto now=std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     auto& vehicle_visual=presentation_vehicle_visual_;
     auto& visual=presentation_visual_;
     {ssne::perf::detail::Scope phase(ssne::perf::detail::RenderVisualSample);presentation_.sample_into(now,visual,&vehicle_visual);}
@@ -2362,7 +2401,11 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
         // Only diagnostic C++ storage is released; native pose registration and
         // render-lease ownership are maintained by their ordinary apply path.
         if(!diagnostics && !enemy_pose_expected_.empty())enemy_pose_expected_.clear();
-        if(frame%30==0 && log_ && replica_cutscene_id_ && ssne::native_cutscene_presenting())log_("[coop-client-cutscene-camera-after-render] id="+std::to_string(replica_cutscene_id_)+" host_tick="+std::to_string(replica_cutscene_tick_)+" differences="+std::to_string(ssne::native_cutscene_camera_differences(replica_cutscene_camera_)));
+        if(frame%30==0 && log_ && replica_cutscene_key_.vote && ssne::native_cutscene_presenting())
+            log_("[coop-client-cutscene-camera-after-render] id="+std::to_string(replica_cutscene_key_.vote)+
+                 " host_tick="+std::to_string(replica_cutscene_tick_)+" differences="+
+                 std::to_string(ssne::native_cutscene_camera_differences(replica_cutscene_camera_))+
+                 " interpolated="+std::to_string(replica_cutscene_blends_));
         if(diagnostics && frame%60==0 && log_ && !enemy_pose_expected_.empty()) {
             unsigned models=0,changed=0;
             for(const auto& [id,pose]:enemy_pose_expected_) {
@@ -2597,12 +2640,23 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
             }
         }
         if(auto cutscene=state->mission.find("Session.Cutscene.Reference");cutscene!=state->mission.end()) {
-            const auto object=native_script_reference_address(std::get<int64_t>(cutscene->second));
+            const NativeCutsceneKey key{state->epoch,uint64_t(std::get<int64_t>(state->mission.at("Session.Cutscene.Id"))),
+                                        uint32_t(std::get<int64_t>(cutscene->second))};
+            const auto object=native_script_reference_address(key.reference);
             const auto& values=std::get<std::vector<float>>(state->mission.at("Session.Cutscene.Camera"));
-            std::array<float,14> camera;std::copy(values.begin(),values.end(),camera.begin());std::string why;
+            NativeCutscenePresentation::Camera camera;
+            std::copy(values.begin(),values.end(),camera.begin());
+            if (!NativeCutscenePresentation::valid(camera)) {report("Invalid authoritative cutscene camera");return;}
+            if (replica_cutscene_key_!=key) {
+                replica_cutscene_presentation_.reset();
+                replica_cutscene_blends_=0;
+            } else if (replica_cutscene_presentation_.ready(key)) camera=replica_cutscene_camera_;
+            // Hold the pose selected by the render clock through snapshot
+            // reconciliation. The newest raw camera remains in the world sample.
+            std::string why;
             if(!object || !ssne::present_native_cutscene(context,*object,camera,why)){report(object?why:"Authoritative cutscene entity missing in local level");return;}
-            replica_cutscene_camera_=camera;replica_cutscene_id_=std::get<int64_t>(state->mission.at("Session.Cutscene.Id"));replica_cutscene_tick_=state->tick;
-        } else {ssne::clear_native_cutscene_presentation();replica_cutscene_id_=0;}
+            replica_cutscene_camera_=camera;replica_cutscene_key_=key;replica_cutscene_tick_=state->tick;
+        } else clear_replica_cutscene();
         if(auto movie=state->mission.find("Session.Movie.Active");movie!=state->mission.end()){
             ssne::NativeMovieState desired;
             desired.active=std::get<int64_t>(movie->second)!=0;
@@ -2858,6 +2912,7 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
             for(const auto& [id,e]:state->entities)if(auto pose=e.properties.find("enemy_bone_matrices");pose!=e.properties.end())enemy_pose_expected_[id]=std::get<std::vector<float>>(pose->second);
         }
         if(!last_revision_ && log_)log_("[coop-client-first-apply] revision="+std::to_string(state->revision)+" objects="+std::to_string(result.objects));
+        const auto previous_revision=last_revision_;
         last_revision_=state->revision;
         presentation_applied_=state;
         const auto movement_owner=client_->status().player;
@@ -2868,13 +2923,20 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
         }
         bool reset_interpolation=false,reset_look=false;
         const auto presentation_owner=client_->status().player;
-        for(const auto& sample:client_->motion_samples(presentation_revision_,state->revision)){
-            const auto transition=presentation_.push(sample.world,sample.received,presentation_owner);
-            reset_interpolation|=transition!=PresentationTransition::Continuous;
-            reset_look|=transition==PresentationTransition::Discontinuity;
+        const bool cinematic=replica_cutscene_key_.vote!=0;
+        // The player view does not draw during a cinematic. Keep only the
+        // bounded camera samples instead of rebuilding its entire world buffer.
+        for(const auto& sample:client_->motion_samples(cinematic?previous_revision:presentation_revision_,state->revision)){
+            if (cinematic) {
+                queue_replica_cutscene_camera(*sample.world,sample.received);
+            } else {
+                const auto transition=presentation_.push(sample.world,sample.received,presentation_owner);
+                reset_interpolation|=transition!=PresentationTransition::Continuous;
+                reset_look|=transition==PresentationTransition::Discontinuity;
+            }
             if(ssne::perf::enabled.load(std::memory_order_relaxed))ssne::perf::snapshot_received.store(sample.received,std::memory_order_relaxed);
         }
-        presentation_revision_=state->revision;
+        presentation_revision_=cinematic?0:state->revision;
         if(reset_look){
             client_->clear_predicted_look();
             local_movement_.reset();

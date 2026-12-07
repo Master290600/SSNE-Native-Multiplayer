@@ -8,7 +8,7 @@ import subprocess
 
 ROOT=Path(__file__).resolve().parents[1]
 PREFIXES=('launcher/','recomp/','libgc/','runtime/','port/','tests/','tools/','cmake/','data/','docs/','licenses/','.github/')
-ROOT_FILES={'.gitignore','.gitattributes','CMakeLists.txt','CMakePresets.json','README.md','README-INTEGRATION.md','LICENSE.txt','THIRD-PARTY-NOTICES.txt'}
+ROOT_FILES={'.gitignore','.gitattributes','CMakeLists.txt','CMakePresets.json','README.md','README-INTEGRATION.md','LICENSE.txt','THIRD-PARTY-NOTICES.txt','recomplauncher.json'}
 SUFFIXES={'.cpp','.h','.hpp','.inc','.cmake','.py','.ps1','.cmd','.rc','.manifest','.txt','.md','.json','.yml','.yaml','.sym','.ttf','.sh'}
 FORBIDDEN_PARTS={'private','generated','recompiled','game_data','saves','states','runs','vendor','build-kit','node_modules','__pycache__'}
 FORBIDDEN_EXT={'.iso','.gcm','.rvz','.wia','.gcz','.ciso','.dol','.bik','.raw','.ram','.state','.coop','.exe','.dll','.o','.obj','.a','.lib','.pdb','.mp4','.bmp','.zip','.7z','.bin'}

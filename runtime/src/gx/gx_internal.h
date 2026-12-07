@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace ssne::gx {
@@ -69,6 +70,13 @@ void bp_written(uint32_t reg, uint32_t value);      // hooks for texture cache i
 void tev_reg_write(uint32_t reg, uint32_t value);  // BP 0xE0-0xE7 (TEV color registers / konst)
 
 // Texture unit
+struct PromptRect { int x, y, w, h; };
+struct PromptEdit {
+    PromptRect glyph, background;
+    int button, icon, icon_height;
+    std::string label;
+};
+
 struct Texture : std::enable_shared_from_this<Texture> {
     int w = 0, h = 0;
     std::vector<uint32_t> rgba;  // decoded RGBA8 (R in low byte)
@@ -79,6 +87,10 @@ struct Texture : std::enable_shared_from_this<Texture> {
     uint8_t copy_fmt = 0, tex_fmt = 0;
     bool intensity = false;
     bool font = false;           // one of the game's two text font atlases (gx_prompts.cpp)
+    bool pack_candidate = false; // original GX pixels; host-generated and repainted UI retain their own appearance
+    const char* hd_prompt_key = nullptr;
+    bool pal_hud_crosshair = false;
+    std::vector<PromptEdit> prompt_edits;
 };
 constexpr unsigned weapon_effect_preload_count = 2;
 std::array<std::shared_ptr<const Texture>, weapon_effect_preload_count> take_weapon_texture_preloads();
@@ -87,6 +99,7 @@ const Texture* get_texture(int map);                // texture bound to map 0..7
 // repainting of a freshly decoded font atlas (returns the variant it was painted for).
 uint32_t prompt_variant(uint32_t sample);
 uint32_t prompt_apply(Texture& t, uint32_t sample);
+bool paint_hd_prompts(const Texture& source, int width, int height, std::vector<uint32_t>& rgba);
 bool prompt_candidate_size(int w, int h);
 std::shared_ptr<const Texture> texture_ref(const Texture* t);  // keep a bound texture alive (GPU frames)
 

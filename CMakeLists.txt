@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(SSNERecomp LANGUAGES C CXX)
-set(SSNE_VERSION "1.2.8.6")  # release version (the launcher's self-update compares it with the latest GitHub release)
+set(SSNE_VERSION "1.2.8.7-rc.1")  # release version (the launcher's self-update compares it with the latest GitHub release)
 
 set(SSNE_UPDATE_REPOSITORY "Master290600/SSNE-Native-Multiplayer" CACHE STRING "GitHub owner/repository for launcher releases")
 if(NOT SSNE_UPDATE_REPOSITORY MATCHES "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -147,7 +147,7 @@ endif()
 if(SSNE_BUILD_LAUNCHER)
   add_executable(ssne-launcher WIN32
     launcher/src/main.cpp launcher/src/launcher_app.cpp launcher/src/platform.cpp launcher/src/config.cpp
-    launcher/src/theme.cpp launcher/src/game_builder.cpp launcher/src/updater.cpp
+    launcher/src/theme.cpp launcher/src/game_builder.cpp launcher/src/updater.cpp launcher/src/hd_pack_install.cpp launcher/src/recomplauncher.cpp
     launcher/src/launcher_json.cpp launcher/src/runtime_kit.cpp launcher/src/translation_patch.cpp
     launcher/src/map_document.cpp launcher/src/map_structure.cpp launcher/src/map_import.cpp launcher/src/map_waves.cpp launcher/src/map_links.cpp launcher/src/map_logic.cpp launcher/src/map_editor_logic.cpp launcher/src/map_editor_links.cpp launcher/src/map_editor_custom.cpp libgc/src/custom_levels.cpp port/src/crosshair_image.cpp port/src/png_write.cpp launcher/src/map_editor.cpp launcher/src/map_editor_structure.cpp launcher/src/map_editor_3d.cpp launcher/src/map_scene.cpp launcher/src/map_gl.cpp launcher/src/map_appearance.cpp launcher/src/map_model_pose.cpp)
   target_link_libraries(ssne-launcher PRIVATE gc imgui SDL2::SDL2main)

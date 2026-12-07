@@ -24,12 +24,16 @@ public:
     void save_test_state(const std::string& path, uint64_t sequence, uint64_t frame);
 
 private:
-    enum class Phase { Idle, Verifying, Extracting, Building, Updating, Preparing };
+    enum class Phase { Idle, Verifying, Extracting, Building, Updating, Preparing, DownloadingHD };
 
     void select_rom(const std::string& path);
     void start_verify();
     void refresh_target(bool force_verify = false);
     void start_install(bool auto_launch = false);          // extract the disc (if needed) and build the game (if a build kit is present)
+    bool hd_available() const;
+    bool has_hd_edition() const;
+    bool install_hd(std::string& message);
+    void start_hd_install();
     bool game_built() const;       // a game executable exists next to the launcher
     bool game_outdated() const;    // built with an older build kit (engine update available): rebuild
     bool game_ready() const { return target_ready_; }
@@ -39,7 +43,7 @@ private:
     void draw_update(ImVec2 p0, ImVec2 p1);  // the update prompt / progress over the window
 
     enum Item { ITEM_PLAY, ITEM_DISC, ITEM_INSTALL, ITEM_FULLSCREEN, ITEM_CLOSE, ITEM_QUIT, ITEM_EDITOR,
-                ITEM_PS2, ITEM_PS2_DISC, ITEM_SHORTCUT, ITEM_COUNT };
+                ITEM_PS2, ITEM_PS2_DISC, ITEM_SHORTCUT, ITEM_HD, ITEM_HD_MEMORY, ITEM_HD_INSTALL, ITEM_COUNT };
     bool item_enabled(int item) const;
     void activate(int item);
     void browse();
@@ -63,6 +67,7 @@ private:
     std::vector<TestRow> test_rows_;
     std::string build_step_;          // guarded by mu_
     LauncherConfig cfg_;
+    std::string hd_edition_pending_; // Read by the UI after the install worker joins.
     std::vector<gc::KnownDump> known_;
 
     std::thread worker_;

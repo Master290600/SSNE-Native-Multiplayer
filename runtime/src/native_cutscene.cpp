@@ -1,11 +1,14 @@
 #include "ssne/native_cutscene.h"
 #include "ssne/runtime.h"
 #include "ssne/game_addresses.h"
+#include "ssne/movie_presentation.h"
 #include "ssne/recomp_hooks.h"
 #include "ssne/replica_simulation.h"
 #include "ssne/native_entity.h"
 #include "ssne/native_party.h"
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <vector>
 namespace ssne {
 namespace {
@@ -17,6 +20,19 @@ std::array<uint32_t,19> saved_view{};
 thread_local bool approved=false;
 bool readable(uint32_t p,unsigned n){return p>=0x80000000u && n<=guest_ram_size() && p<=guest_ram_end()-n;}
 bool valid(uint32_t object){return readable(object,0x178) && mem_read32(object+0x48)==0x80203078u;}
+uint32_t selected_cutscene_object() {
+    if(mem_read32(0x80000000u)!=0x47334250u || !(mem_read32(0x802ABAD0u)&0x10u) ||
+       mem_read32(game_address(0x802DB0E0u))!=4)return 0;
+    const auto engine=mem_read32(0x802ABAA0u);
+    if(!readable(engine,0x600))return 0;
+    const auto view=native_party_view_engine(engine)+0xDC+(native_party_extended()?24u:4u)*76;
+    if(!readable(view,76) || !mem_read32(view+0x30))return 0;
+    const auto camera=mem_read32(view);
+    if(camera<0x13Cu)return 0;
+    const auto object=camera-0x13Cu;
+    if(!valid(object) || (object!=presentation_object && !mem_read32(object+0x60)))return 0;
+    return object;
+}
 bool authored_border(uint32_t object,float& border){
     // PAL STARTCUTSCENE (80078478-80078538) applies the authored flag and
     // CutSceneBorderSize to the shared camera's upper/lower view coordinates.
@@ -64,16 +80,28 @@ void install_native_cutscene_gate(){
     });
 }
 bool native_cutscene_is_presenting(uint32_t object){
-    if(mem_read32(game_address(0x802DB0E0u))!=4 || !valid(object) || !mem_read32(object+0x60) || !(mem_read32(0x802ABAD0u)&0x10u))return false;
-    const auto engine=mem_read32(0x802ABAA0u);
-    if(!readable(engine,0x600))return false;
-    const auto view=native_party_view_engine(engine)+0xDC+(native_party_extended()?24u:4u)*76;
     // A camera entity can keep updating while gameplay still renders player
-    // views. Its local +60 flag alone does not make it the visible cinematic.
-    // Mirror only the camera selected by the original host renderer.
-    return readable(view,76) && mem_read32(view)==object+0x13Cu && mem_read32(view+0x30)!=0;
+    // views. Use the viewport selected by the game, including offline play
+    // where the multiplayer skip and camera lifetime hooks are inactive.
+    return object && selected_cutscene_object()==object;
 }
-bool native_cutscene_presenting(){return presentation_object!=0 || native_cutscene_is_presenting(host_camera_object);}
+bool native_cutscene_presenting(){return presentation_object!=0 || selected_cutscene_object()!=0;}
+void trace_native_cutscene_frame() {
+    static const bool enabled=std::getenv("SSNE_TEST_HIDDEN") && std::getenv("SSNE_TEST_CUTSCENE_FRAME_TRACE");
+    if(!enabled || native_movie_presenting())return;
+    const auto object=selected_cutscene_object();
+    if(!object)return;
+    uint64_t pose=14695981039346656037ull;
+    for(unsigned i=0;i<14;++i){
+        pose^=mem_read32(object+0x140u+i*4);
+        pose*=1099511628211ull;
+    }
+    const auto now=std::chrono::steady_clock::now().time_since_epoch();
+    const auto us=std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+    const auto reference=mem_read32(object+0x50u);
+    log_message("[native-cutscene-frame] us="+std::to_string(us)+" ref="+std::to_string(reference)+
+                " pose="+std::to_string(pose));
+}
 bool validate_native_cutscene_checkpoint(const NativeCutsceneCheckpoint& s,std::string& error){
     if(replica_simulation() || approved || presentation_object){error="Cutscene checkpoint requires idle host context";return false;}
     if(s.active>1 || (s.camera ? (!valid(s.camera) || mem_read32(s.camera+0x50)!=s.reference || bool(mem_read32(s.camera+0x60))!=bool(s.active)) : (s.reference || s.active))){error="Saved cinematic camera does not match restored RAM";return false;}

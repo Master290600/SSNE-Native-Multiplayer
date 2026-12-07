@@ -6,6 +6,14 @@ namespace port::settings_text {
 // names remain outside the catalog. Native language order: EN=0, DE=1, FR=2.
 struct Row { std::string_view en, de, fr; };
 inline constexpr Row rows[] = {
+    {"HD textures", "HD-Texturen", "Textures HD"},
+    {"HD weapon models", "HD-Waffenmodelle", "Modèles d’armes HD"},
+    {"HD hands", "HD-Hände", "Mains HD"},
+    {"Install the optional HD pack in the launcher.", "Installiere das optionale HD-Paket im Launcher.", "Installez le pack HD facultatif dans le lanceur."},
+    {"HD textures require the GPU renderer.", "HD-Texturen brauchen den GPU-Renderer.", "Les textures HD nécessitent le moteur de rendu GPU."},
+    {"Install the updated HD model pack in the launcher for separate model options.", "Installiere das aktualisierte HD-Modellpaket im Launcher, um Waffen und Hände getrennt einzustellen.", "Installez le pack de modèles HD mis à jour dans le lanceur pour régler les modèles séparément."},
+    {"Restart the game to apply changes to weapons and hands.", "Starte das Spiel neu, um die Änderungen an Waffen und Händen zu übernehmen.", "Redémarrez le jeu pour appliquer les changements aux armes et aux mains."},
+    {"Texture changes apply immediately. Model changes apply after restarting the game.", "Texturen werden sofort umgeschaltet. Änderungen an Modellen gelten nach dem Spielneustart.", "Les textures changent immédiatement. Les modèles changent au redémarrage du jeu."},
     {"Progress could not be saved to the memory card. The session will continue.", "Der Fortschritt konnte nicht auf der Speicherkarte gespeichert werden. Die Sitzung geht weiter.", "Impossible de sauvegarder la progression sur la carte mémoire. La partie continue."},
     {"Skip votes %u / %u", "Stimmen zum Überspringen %u / %u", "Votes pour passer %u / %u"},
     {"press a pad button...", "Controller-Taste drücken...", "Appuyez sur un bouton de la manette..."},
@@ -47,7 +55,7 @@ inline constexpr Row rows[] = {
     {"Monitor", "Bildschirm", "Écran"},
     {"The screen used for fullscreen (and where the window opens).", "Der Bildschirm für den Vollbildmodus und das Öffnen des Fensters.", "L'écran utilisé en plein écran et sur lequel la fenêtre s'ouvre."},
     {"Vertical sync", "Vertikale Synchronisation", "Synchronisation verticale"},
-    {"Syncs to your monitor's refresh rate: no tearing. Turn it off only with a frame rate limit set.", "Passt sich der Bildwiederholrate des Bildschirms an und verhindert Bildrisse. Nur mit gesetzter Bildratenbegrenzung ausschalten.", "Se synchronise avec la fréquence de l'écran pour éviter les déchirures. Ne désactivez cette option qu'avec une limite d'images par seconde."},
+    {"Matches your monitor's refresh rate to prevent tearing.", "Passt sich der Bildwiederholrate des Bildschirms an und verhindert Bildrisse.", "Se synchronise avec la fréquence de l’écran pour éviter les déchirures."},
     {"Info bar at the top  (Shift+F1)", "Infoleiste oben  (Shift+F1)", "Barre d'infos en haut  (Shift+F1)"},
     {"Hidden", "Ausgeblendet", "Masquée"},
     {"Frame rate only", "Nur Bildrate", "Images par seconde uniquement"},
@@ -57,7 +65,7 @@ inline constexpr Row rows[] = {
     {"When shaders have to be compiled (the first start, or after a graphics driver update), a small box in the\nbottom-right corner shows the progress. The frame rate can dip until it's done.", "Wenn Shader kompiliert werden müssen (beim ersten Start oder nach einem Grafiktreiber-Update), zeigt ein kleines Feld\nunten rechts den Fortschritt. Bis zum Abschluss kann die Bildrate sinken.", "Lorsque les shaders doivent être compilés (au premier démarrage ou après une mise à jour du pilote graphique),\nun petit encadré en bas à droite affiche la progression. La fluidité peut baisser pendant cette opération."},
     {"Frame rate", "Bildrate", "Images par seconde"},
     {"60 (original)", "60 (Original)", "60 (d'origine)"},
-    {"Unlimited (vsync)", "Unbegrenzt (VSync)", "Illimitée (VSync)"},
+    {"Unlimited", "Unbegrenzt", "Illimitée"},
     {"Frame rate limit  (F10)", "Bildratenbegrenzung  (F10)", "Limite d'images par seconde  (F10)"},
     {"The selected frame rate applies on foot and in vehicles.\nMenus, the pause screen and cutscenes run at up to 60 fps.\nUnlimited is still capped by your monitor when vertical sync is on.", "Die gewählte Bildrate gilt zu Fuß und in Fahrzeugen.\nMenüs, Pausenbildschirm und Zwischensequenzen laufen mit bis zu 60 Bildern pro Sekunde.\nBei aktiver vertikaler Synchronisation begrenzt der Bildschirm auch die Einstellung Unbegrenzt.", "La fréquence choisie s’applique à pied et en véhicule.\nLes menus, la pause et les cinématiques tournent à 60 images par seconde au maximum.\nAvec la synchronisation verticale, le mode Illimitée reste limité par votre écran."},
     {"Sync game to display", "Spiel mit dem Bildschirm synchronisieren", "Synchroniser le jeu avec l'écran"},

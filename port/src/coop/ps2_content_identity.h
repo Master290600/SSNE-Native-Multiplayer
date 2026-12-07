@@ -1,4 +1,5 @@
 #pragma once
+#include "gc/native_path.h"
 #include "gc/sha256.h"
 #include <algorithm>
 #include <atomic>
@@ -18,7 +19,7 @@ inline bool valid_skin_choice(unsigned skin) {
 }
 inline uint64_t ps2_content_fingerprint(const std::filesystem::path& data,uint64_t original) {
     const auto root=data/"files";
-    const auto manifest=root/"ps2-skin-content.txt";
+    const auto manifest=gc::native_path(root/"ps2-skin-content.txt");
     if(!std::filesystem::exists(manifest)) {
         installed_skin_count.store(11,std::memory_order_relaxed);
         return original;
@@ -46,10 +47,11 @@ inline uint64_t ps2_content_fingerprint(const std::filesystem::path& data,uint64
         if((!required.contains(name)&&!text)||!seen.insert(name).second ||
            expected.find_first_not_of("0123456789abcdef")!=std::string::npos)
             throw std::runtime_error("Invalid PS2 content path/checksum");
-        const auto path=root/std::filesystem::path(name);
+        const auto path=gc::native_path(root/std::filesystem::path(name));
         if(!std::filesystem::is_regular_file(path)||std::filesystem::file_size(path)>64u*1024*1024)
             throw std::runtime_error("PS2 content file missing: "+name);
-        auto actual=gc::sha256_file(path.string());
+        const auto utf8=path.u8string();
+        auto actual=gc::sha256_file(std::string(utf8.begin(),utf8.end()));
         std::transform(actual.begin(),actual.end(),actual.begin(),[](unsigned char c){return char(c>='A'&&c<='F'?c+32:c);});
         if(actual!=expected)throw std::runtime_error("PS2 content checksum differs: "+name);
     }

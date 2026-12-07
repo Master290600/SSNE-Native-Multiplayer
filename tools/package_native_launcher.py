@@ -52,6 +52,7 @@ def main():
     def copy(origin,relative):
         target=output/relative;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(origin,target)
     copy(args.launcher,'SSNE-RECOOP-Native.exe')
+    copy(source/'recomplauncher.json','recomplauncher.json')
     for name in ('gctool.exe','known_dumps.txt','LICENSE.txt'):
         copy(base/name,name)
     for name in ('kit.ini','SSNE-RECOOP-Native.exe','G3BE9G_r1.sym','G3BP9G_r0.sym'):

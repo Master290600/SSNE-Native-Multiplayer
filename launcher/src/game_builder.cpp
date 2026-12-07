@@ -23,10 +23,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#else
-#include <fcntl.h>
-#include <sys/file.h>
-#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -435,17 +431,6 @@ bool native_ps2_removal_needed(const launcher::RuntimeKit& kit,const fs::path& d
     }catch(const std::exception&){ /* Recover interrupted imports from their verified backups. */ }
     return has_originals;
 }
-struct NativeBuildLock {
-#ifdef _WIN32
-    HANDLE handle=INVALID_HANDLE_VALUE;
-    explicit NativeBuildLock(const fs::path& path){handle=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);native_need(handle!=INVALID_HANDLE_VALUE,"another native game build is running or build cache is not writable");}
-    ~NativeBuildLock(){if(handle!=INVALID_HANDLE_VALUE)CloseHandle(handle);}
-#else
-    int handle=-1;
-    explicit NativeBuildLock(const fs::path& path){handle=::open(path.c_str(),O_CREAT|O_RDWR,0600);if(handle<0||::flock(handle,LOCK_EX|LOCK_NB)!=0){if(handle>=0)::close(handle);handle=-1;throw std::runtime_error("another native game build is running or build cache is not writable");}}
-    ~NativeBuildLock(){if(handle>=0){::flock(handle,LOCK_UN);::close(handle);}}
-#endif
-};
 std::vector<fs::path> native_generated_files(const fs::path& root){
     std::vector<fs::path> files;for(const auto& e:fs::directory_iterator(root))if(e.is_regular_file()&&(e.path().extension()==".cpp"||e.path().extension()==".h"))files.push_back(e.path());
     std::sort(files.begin(),files.end());native_need(!files.empty()&&files.size()<4096&&fs::is_regular_file(root/"recomp_funcs.h"),"native translator produced incomplete output");return files;
@@ -553,7 +538,12 @@ bool GameBuilder::build_native(const BuildKit& kit,const std::string& data,const
     try{
         const auto& native=kit.runtime;native_need(S(fs::weakly_canonical(P(data)))==native.data_dir,"installed data changed after native target selection");native_need(P(output).lexically_normal()==P(kit.output_exe(native.project_dir)).lexically_normal()&&native_contained(P(native.project_dir),P(output)),"native output must stay within its selected Multiplayer target");
         native_need(fs::weakly_canonical(P(kit.compiler))==fs::weakly_canonical(P(native.compiler))&&fs::weakly_canonical(P(kit.toolchain_dir))==fs::weakly_canonical(P(native.project_dir)/"build-kit/toolchain"),"base compiler/toolchain path differs from the pinned native toolchain");
-        const auto work=P(kit.dir)/"native-multiplayer-work";fs::create_directories(work/"logs");NativeBuildLock lock(work/"build.lock");log_path=S(work/"logs/build.log");log("Native multiplayer build "+native.fingerprint);
+        const auto work = P(kit.dir) / "native-multiplayer-work";
+        fs::create_directories(work / "logs");
+        platform::ExclusiveFileLock lock(work / "build.lock");
+        native_need(bool(lock), "another native game build is running or build cache is not writable");
+        log_path = S(work / "logs/build.log");
+        log("Native multiplayer build " + native.fingerprint);
         native_need(!cancel,"cancelled");report("Verifying the native runtime",0);native_need(launcher::verify_runtime_kit(native,false,error),error);
         const auto destination=P(native.project_dir)/"Multiplayer";native_need(native_contained(P(native.project_dir),destination),"Multiplayer directory is outside the installation");fs::create_directories(destination);native_recover_publish(destination);
         report("Preparing the compiler",0);native_need(get_toolchain(kit,report,cancel,error),error);native_need(launcher::verify_runtime_kit(native,true,error),error);

@@ -25,6 +25,12 @@ bool gpu_renderer_player_views_active();
 void gx_use_gpu(bool on);    // choose the renderer before boot (default: software)
 void gx_set_gpu_vertex(bool on);  // GPU renderer: texgen + lighting in the vertex shader (default on; before boot)
 bool gx_gpu_active();
+// Set the UTF-8 pack path before renderer initialization; loading runs on the render thread.
+void gx_set_hd_texture_directory(const std::string& directory);
+// Set before renderer initialization. An explicit scale overrides the diagnostic environment setting.
+bool gx_set_hd_texture_max_scale(const std::string& value);
+void gx_set_hd_textures(bool enabled);
+void gx_queue_hd_texture_level(const std::string& level);
 // Guest resource and loading hooks stage copies for the thread owning OpenGL.
 void gx_stage_weapon_effect_texture(uint32_t address, unsigned width, unsigned height, uint32_t format);
 void gx_allow_weapon_effect_uploads();
