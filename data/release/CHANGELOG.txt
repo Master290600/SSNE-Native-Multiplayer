@@ -1,3 +1,7 @@
+1.2.8.7 (Windows x64)
+  - RecompLauncher Easy Setup and optional PAL HD pack.
+  - HD-ready runtime, camera and double Colt fixes.
+
 SSNE-RECOOP-Native 1.2.8.6 (Windows x64, multiplayer build 269, protocol 72)
 
   - Added the Extended campaign with ten Lost Levels integrated into the 42-level route. Each completed stage unlocks the following one for that profile.
