@@ -2749,9 +2749,15 @@ int main(int argc, char** argv) {
     port::update_crosshair_renderer(g_set);
     SDL_StartTextInput();
     const auto hand_grenade_profile = std::filesystem::u8path(base_dir);
-    g_hand_grenade_hud.load(hand_grenade_profile);
-    g_hand_grenade_audio.load(hand_grenade_profile);
-    ssne::configure_hand_grenade_model(hand_grenade_profile);
+    const auto packaged_grenades = install_root / "Extras/HandGrenade";
+    const bool grenade_hud_loaded = g_hand_grenade_hud.load(hand_grenade_profile, packaged_grenades);
+    g_hand_grenade_audio.load(hand_grenade_profile, packaged_grenades);
+    const bool grenade_model_loaded = ssne::configure_hand_grenade_model(hand_grenade_profile, packaged_grenades);
+    if (hidden_test && getenv("SSNE_TEST_HAND_GRENADE")) {
+        log_line(std::string("[hand-grenade-assets] HUD=") + (grenade_hud_loaded ? "loaded" : "fallback") +
+                 " models=" + (grenade_model_loaded ? "loaded" : "fallback") +
+                 " throw=" + (g_hand_grenade_audio.has(port::HandGrenadeAudio::Cue::Throw) ? "loaded" : "fallback"));
+    }
     open_audio();
     ssne::set_hand_grenade_sound_override(g_audio_dev && g_hand_grenade_audio.has(port::HandGrenadeAudio::Cue::Throw));
     std::thread(watchdog).detach();

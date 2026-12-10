@@ -431,8 +431,8 @@ void gx_record_wide_angle(float tan_half_horizontal,float strength) {
     if(gpu_enabled())gpu_record_wide_angle(tan_half_horizontal,strength);
 }
 
-bool configure_hand_grenade_model(const std::filesystem::path& profile) {
-    return gx::load_hand_grenade_model(profile);
+bool configure_hand_grenade_model(const std::filesystem::path& profile, const std::filesystem::path& packaged) {
+    return gx::load_hand_grenade_model(profile, packaged);
 }
 
 void gx_fifo_write(uint32_t value, int size) {

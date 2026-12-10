@@ -1,3 +1,7 @@
+1.2.9.0 (Windows x64)
+
+The Windows ZIP now includes the original Serious Sam 2 hand-grenade pickup and projectile models and textures, HUD icon and grenade sounds. Easy Setup and the standalone launcher use the bundled resources automatically. Hand grenades can be enabled in Gameplay Extras.
+
 1.2.8.9 (Windows x64)
 
 

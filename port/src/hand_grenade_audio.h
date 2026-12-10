@@ -19,10 +19,14 @@ public:
     enum class Cue { Throw, Pickup };
 
     // Load once before opening the SDL audio device.
-    void load(const std::filesystem::path& profile) {
-        const auto dir = profile / "ss2-hand-grenade";
-        clips_[0].samples = load_wav(dir / "throw.wav");
-        clips_[1].samples = load_wav(dir / "pickup.wav");
+    void load(const std::filesystem::path& profile, const std::filesystem::path& packaged) {
+        constexpr std::array names{"throw.wav", "pickup.wav"};
+        for (size_t i = 0; i < clips_.size(); ++i) {
+            const auto name = std::filesystem::path("ss2-hand-grenade") / names[i];
+            clips_[i].samples = load_wav(profile / name);
+            if (clips_[i].samples.empty() && !packaged.empty())
+                clips_[i].samples = load_wav(packaged / name);
+        }
     }
 
     bool has(Cue cue) const noexcept { return !clips_[static_cast<unsigned>(cue)].samples.empty(); }

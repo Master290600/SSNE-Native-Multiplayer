@@ -15,15 +15,18 @@ namespace port {
 
 class HandGrenadeHud {
 public:
-    void load(const std::filesystem::path& profile) {
+    bool load(const std::filesystem::path& profile, const std::filesystem::path& packaged) {
         CrosshairImage icon;
         std::string error;
-        if (!load_crosshair_png(profile / "ss2-hand-grenade" / "hud.png", icon, error)) return;
+        const auto name = std::filesystem::path("ss2-hand-grenade/hud.png");
+        if (!load_crosshair_png(profile / name, icon, error) &&
+            (packaged.empty() || !load_crosshair_png(packaged / name, icon, error))) return false;
 
         texture_ = upload_hud_texture(icon.width, icon.height, icon.rgba.data());
         top_left_ = {float(icon.visible.left) / icon.width, float(icon.visible.top) / icon.height};
         bottom_right_ = {float(icon.visible.right) / icon.width, float(icon.visible.bottom) / icon.height};
         aspect_ = float(icon.visible.width()) / float(icon.visible.height());
+        return texture_ != 0;
     }
 
     void draw(ImDrawList& draw, const GameViewRect& image, bool hud_edges, int ammo) {

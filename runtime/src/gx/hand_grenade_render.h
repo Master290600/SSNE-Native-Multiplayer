@@ -116,20 +116,31 @@ inline std::shared_ptr<HandGrenadeMesh> load_grenade_mesh(const std::filesystem:
     return payload;
 }
 
-inline bool load_hand_grenade_model(const std::filesystem::path& profile) {
-    const auto folder = profile / "ss2-hand-grenade";
-    const auto shell = load_grenade_texture(folder / "model.tga", 128, 128, {0x46, 0x5f, 0x32});
-    auto projectile = shell ? load_grenade_mesh(folder / "model.mesh", 165, 206, 198) : nullptr;
-    if (projectile) {
-        projectile->metal = make_grenade_texture(1, 1);
-        projectile->metal->rgba[0] = 0xff484848u;
-        projectile->shell = shell;
-    }
-    auto pickup = shell ? load_grenade_mesh(folder / "pickup.mesh", 870, 870, 990) : nullptr;
-    if (pickup) {
-        pickup->metal = load_grenade_texture(folder / "pickup-metal.tga", 512, 512, {255, 255, 255});
-        pickup->shell = shell;
-        if (!pickup->metal) pickup.reset();
+inline bool load_hand_grenade_model(const std::filesystem::path& profile,
+                                    const std::filesystem::path& packaged) {
+    std::shared_ptr<HandGrenadeMesh> projectile, pickup;
+    for (const auto* root : {&profile, &packaged}) {
+        if (projectile && pickup) break;
+        if (root->empty()) continue;
+        const auto folder = *root / "ss2-hand-grenade";
+        const auto shell = load_grenade_texture(folder / "model.tga", 128, 128, {0x46, 0x5f, 0x32});
+        if (!shell) continue;
+        if (!projectile) {
+            projectile = load_grenade_mesh(folder / "model.mesh", 165, 206, 198);
+            if (projectile) {
+                projectile->metal = make_grenade_texture(1, 1);
+                projectile->metal->rgba[0] = 0xff484848u;
+                projectile->shell = shell;
+            }
+        }
+        if (!pickup) {
+            pickup = load_grenade_mesh(folder / "pickup.mesh", 870, 870, 990);
+            if (pickup) {
+                pickup->metal = load_grenade_texture(folder / "pickup-metal.tga", 512, 512, {255, 255, 255});
+                pickup->shell = shell;
+                if (!pickup->metal) pickup.reset();
+            }
+        }
     }
     std::atomic_store_explicit(&grenade_model, std::shared_ptr<const HandGrenadeMesh>(projectile),
                                std::memory_order_release);
