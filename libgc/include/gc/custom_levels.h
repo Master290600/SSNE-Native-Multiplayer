@@ -1,5 +1,7 @@
 #pragma once
 #include "gc/sha256.h"
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -52,6 +54,30 @@ inline std::filesystem::path prepared_cache_path(const std::filesystem::path &ro
   for (const auto *name : {"fst.bin", "boot.bin", "main.dol"}) {
     const auto file = (data / "sys" / name).u8string();
     signature += gc::sha256_file(std::string(file.begin(), file.end()));
+  }
+  // The merged tree hard-links loose campaign maps. Replacing a level in the
+  // editor leaves the original disc tables unchanged and retires that link.
+  const auto installed_levels = data / "files/Levels";
+  if (std::filesystem::is_directory(installed_levels)) {
+    std::vector<std::string> versions;
+    for (const auto &entry : std::filesystem::directory_iterator(installed_levels)) {
+      const auto filename = entry.path().filename().u8string();
+      std::string name(filename.begin(), filename.end());
+      for (auto &character : name)
+        if (character >= 'A' && character <= 'Z')
+          character += 'a' - 'A';
+      if (name.ends_with(".ssw") && entry.is_regular_file()) {
+        const auto elapsed = entry.last_write_time().time_since_epoch();
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
+        const auto fraction = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed - seconds);
+        versions.push_back(name + "\t" + std::to_string(entry.file_size()) +
+                           "\t" + std::to_string(seconds.count()) +
+                           ":" + std::to_string(fraction.count()));
+      }
+    }
+    std::sort(versions.begin(), versions.end());
+    for (const auto &version : versions)
+      signature += "\n" + version;
   }
   gc::Sha256 digest;
   digest.update(signature.data(), signature.size());

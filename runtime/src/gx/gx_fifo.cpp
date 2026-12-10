@@ -17,6 +17,8 @@
 #include "gx_gpu_frame.h"
 #include "gx_decode_timeline.h"
 #include "gx_crosshair.h"
+#include "hand_grenade_render.h"
+#include "ssne/hand_grenade_render.h"
 #include "gx_internal.h"
 #include "../state_io.h"
 #include "ssne/gx.h"
@@ -189,6 +191,10 @@ size_t parse(const uint8_t* p, size_t n, int depth) {
         case 0x44: need = 1; break;
         case 0x48: need = 1; break;
         case 0x61: need = 5; break;
+        case gx::grenade_opcode:
+            if (depth == 0 && n - i < 2) return i;
+            need = depth == 0 && (p[i + 1] == gx::grenade_begin || p[i + 1] == gx::grenade_pickup_begin || p[i + 1] == gx::grenade_end) ? 2 : 1;
+            break;
         case gx::kCrosshairOpcode:
             if(depth==0){if(n-i<2)return i;need=p[i+1]==gx::kCrosshairMagic?gx::kCrosshairTokenBytes:1;}else need=1;
             break;
@@ -204,6 +210,11 @@ size_t parse(const uint8_t* p, size_t n, int depth) {
 #endif
                 s_prims++;
                 s_verts += count;
+                if (count && draw_hand_grenade(p + i + 3)) {
+                    i += need;
+                    s_cmds++;
+                    continue;
+                }
                 static const bool gpu_tl = gpu_vertex_shading();
                 const bool crosshair=custom_crosshair_stream_active();
                 auto cpu_draw=[&]{decode_vertices(vat,p+i+3,count,g_vtx);if(crosshair)custom_crosshair_prepare(op&0xf8,g_vtx);draw(op&0xf8,g_vtx);if(crosshair)custom_crosshair_finish_draw();};
@@ -238,6 +249,10 @@ size_t parse(const uint8_t* p, size_t n, int depth) {
         case 0x38: load_indexed_xf(15, rd32(p + i + 1)); break;
         case 0x40: call_display_list(rd32(p + i + 1), rd32(p + i + 5), depth); break;
         case 0x61: load_bp(rd32(p + i + 1)); break;
+        case gx::grenade_opcode:
+            if (need == 2) hand_grenade_marker(p[i + 1]);
+            else s_unknown = op;
+            break;
         case gx::kCrosshairOpcode:
             if(depth==0&&need==gx::kCrosshairTokenBytes)custom_crosshair_marker((uint64_t(rd32(p+i+2))<<32)|rd32(p+i+6));
             else s_unknown=op;
@@ -254,6 +269,7 @@ size_t parse(const uint8_t* p, size_t n, int depth) {
 size_t head_need(const uint8_t* p, size_t n) {
     if (!n) return 0;
     uint8_t op = p[0];
+    if (op == gx::grenade_opcode) return n < 2 ? 2 : 0;
     if(op==gx::kCrosshairOpcode)return n<2?2:p[1]==gx::kCrosshairMagic?gx::kCrosshairTokenBytes:0;
     if (op == 0x10) return n < 5 ? 5 : 5 + 4 * size_t((rd32(p + 1) >> 16) + 1);
     if ((op & 0x80) && op <= 0xBF) return n < 3 ? 3 : 3 + size_t(uint32_t(p[1]) << 8 | p[2]) * vertex_size(op & 7);
@@ -409,6 +425,16 @@ void gx_sync() {
     g_sync_waiting.store(false);
 }
 
+void gx_record_wide_angle(float tan_half_horizontal,float strength) {
+    gx_sync();
+    std::lock_guard<std::mutex> lock(G);
+    if(gpu_enabled())gpu_record_wide_angle(tan_half_horizontal,strength);
+}
+
+bool configure_hand_grenade_model(const std::filesystem::path& profile) {
+    return gx::load_hand_grenade_model(profile);
+}
+
 void gx_fifo_write(uint32_t value, int size) {
     if (!g_started) start_gx_thread();
     s_bytes += size;
@@ -532,6 +558,7 @@ bool gx_state_load(StateReader& r, bool apply) {
         g_producer_context_offset=g_pending.size();
         if(!scoped_state&&!g_pending.empty())std::fprintf(stderr,"GX01 pending prefix uses explicit legacy/live decode fallback\n");
     }
+    hand_grenade_marker(gx::grenade_end);
     custom_crosshair_reset_stream(); // Private tickets/config are not guest state; stale queued tags fall back safely.
     g_need=0; // state files preserve pending bytes, not derived parser thresholds
     tev_regs_access(regs, konst, true);

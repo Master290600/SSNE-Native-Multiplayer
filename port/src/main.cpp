@@ -1,3 +1,4 @@
+#include "ssne/native_movement_step.h"
 // ssne-port: the PC executable. Boots the recompiled game on a guest thread and shows a live
 // status window (game log, GPU/disc/audio activity) while the GX renderer is being built.
 #include <SDL.h>
@@ -62,11 +63,17 @@
 #include "multiplayer_input.h"
 #include "team_hud_render.h"
 #include "tactical_ping.h"
+#include "combat_hud_render.h"
 #include "settings_menu_i18n.h"
 #include "mod_menu.h"
 #include "png_write.h"
 #include "game_view_geometry.h"
 #include "native_menu_mouse.h"
+#include "menu_update_banner.h"
+#include "mouse_weapon_wheel.h"
+#include "hand_grenade_hud.h"
+#include "ssne/hand_grenade_render.h"
+#include "hand_grenade_audio.h"
 #include "native_menu_carousel.h"
 #include "native_crosshair.h"
 #include "crosshair_renderer.h"
@@ -100,6 +107,7 @@
 #include "coop/custom_levels_runtime.h"
 #include "coop/native_lobby.h"
 #include "coop/native_frontend.h"
+#include "coop/health_regeneration.h"
 #include "coop/invite_settings.h"
 #include "coop/startup_save.h"
 #include "test_bot.h"
@@ -131,6 +139,10 @@ std::array<port::ControllerReleaseGate,port::Settings::kPadSlots> g_chat_pad_rel
 SDL_Window* g_chat_window=nullptr;
 bool g_native_frontend_enabled=false;
 void setup_native_frontend(const std::string&);
+void apply_native_hand_grenade_rule(bool enabled);
+void apply_native_sprint_rule(bool enabled);
+void apply_native_regeneration_rule(bool enabled);
+void apply_native_mirrored_levels_rule(bool enabled);
 void session_frontend_frame(PPCContext&,uint64_t);
 void session_frontend_tick(PPCContext&,uint64_t);
 std::unique_ptr<port::coop::AuthoritativeServer> g_coop_server;
@@ -300,6 +312,13 @@ void guest_main(std::string data_dir) {
         port::install_native_crosshair();
         if(g_native_frontend_enabled){
             setup_native_frontend(data_dir);port::coop::install_native_frontend();
+            if (g_coop_host) {
+                const auto options=port::coop::native_frontend_options();
+                apply_native_hand_grenade_rule(options.hand_grenades);
+                apply_native_sprint_rule(options.sprint);
+                apply_native_regeneration_rule(options.regeneration);
+                apply_native_mirrored_levels_rule(options.mirrored_levels);
+            }
             if(g_coop_host || g_coop_client)ssne::set_authoritative_gameplay(true);
             {std::string why;if(!ssne::install_editor_logic_effects(why))throw std::runtime_error(why);ssne::set_editor_logic_effects_authoritative(!g_coop_client);}
             {std::string why;if(!ssne::install_editor_logic_use(why))throw std::runtime_error(why);ssne::set_editor_logic_use_authoritative(!g_coop_client);}
@@ -350,6 +369,85 @@ uint64_t g_frame_seq = 0;
 float g_software_frame_wide = 1.f;
 // UI-thread copy of exactly the image rectangle submitted by draw_game_view.
 port::GameViewRect g_pointer_image;
+port::MouseWeaponWheel g_weapon_wheel_mouse;
+ssne::NativeWeaponWheelView g_weapon_wheel_view;
+bool g_weapon_wheel_routed_fire = false;
+float g_mouse_dx = 0, g_mouse_dy = 0;
+
+void hide_desktop_weapon_wheel_cursor(bool visible) {
+    if (getenv("SSNE_TEST_HIDDEN")) return;
+    static int original = -1;
+    if (visible && original < 0) {
+        original = SDL_ShowCursor(SDL_QUERY);
+        SDL_ShowCursor(SDL_DISABLE);
+    } else if (!visible && original >= 0) {
+        SDL_ShowCursor(original);
+        original = -1;
+    }
+}
+
+void cancel_mouse_weapon_wheel() {
+    auto& mouse = g_weapon_wheel_mouse;
+    if (!mouse.owns()) return;
+    mouse.holding = false;
+    mouse.hovered = mouse.clicked_weapon = -1;
+    mouse.closing = g_weapon_wheel_view.open;
+    ssne::set_native_weapon_wheel_pointer(mouse.closing, -1);
+    if (mouse.closing && g_coop_client) g_coop_weapon = 31;
+    hide_desktop_weapon_wheel_cursor(false);
+}
+
+bool handle_mouse_weapon_wheel_event(const SDL_Event& event) {
+    auto& mouse = g_weapon_wheel_mouse;
+    if (event.type == SDL_MOUSEBUTTONUP && event.button.button == SDL_BUTTON_LEFT)
+        return std::exchange(mouse.suppress_left, false);
+    if (event.type != SDL_MOUSEBUTTONDOWN || event.button.button != SDL_BUTTON_LEFT ||
+        !mouse.owns() || !g_weapon_wheel_view.open) return false;
+    mouse.suppress_left = true;
+    if (mouse.holding && mouse.clicked_weapon < 0) {
+        mouse.move(g_pointer_image, g_mouse_dx, g_mouse_dy);
+        g_mouse_dx = g_mouse_dy = 0;
+        mouse.clicked_weapon = mouse.hit(g_pointer_image, g_weapon_wheel_view);
+    }
+    return true;
+}
+
+void trace_mouse_weapon_wheel(const port::GameViewRect& image) {
+    static const bool enabled = getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_TEST_WEAPON_WHEEL");
+    if (!enabled) return;
+    static uint32_t previous = 0;
+    const auto now = SDL_GetTicks();
+    if (now - previous < 30) return;
+    previous = now;
+    const auto& wheel = g_weapon_wheel_view;
+    const auto& mouse = g_weapon_wheel_mouse;
+    const auto pos = mouse.cursor(image);
+    std::ofstream out("weapon-wheel-state.json.pending");
+    out << "{\"available\":" << (wheel.available ? "true" : "false")
+        << ",\"visible\":" << (wheel.open ? "true" : "false")
+        << ",\"mouse\":" << (mouse.visible(wheel) ? "true" : "false")
+        << ",\"hover\":" << mouse.hovered << ",\"equipped\":" << wheel.equipped
+        << ",\"cursor\":[" << pos.x << ',' << pos.y << "],\"radius\":" << port::weapon_wheel_cursor_radius
+        << ",\"fire\":" << (g_weapon_wheel_routed_fire ? "true" : "false")
+        << ",\"view\":[" << image.x << ',' << image.y << ',' << image.width << ',' << image.height
+        << "],\"slots\":[";
+    bool first = true;
+    for (const auto& slot : wheel.entries) {
+        if (!std::exchange(first, false)) out << ',';
+        const auto c = port::MouseWeaponWheel::center(image, slot);
+        const auto r = port::MouseWeaponWheel::radius(image, slot);
+        out << "{\"id\":" << slot.weapon << ",\"x\":" << c.x << ",\"y\":" << c.y
+            << ",\"rx\":" << r << ",\"ry\":" << r
+            << ",\"selectable\":" << (slot.selectable ? "true" : "false") << '}';
+    }
+    out << "]}"; out.close();
+    if (out) {
+        std::remove("weapon-wheel-state.json");
+        std::rename("weapon-wheel-state.json.pending", "weapon-wheel-state.json");
+    }
+}
+port::HandGrenadeHud g_hand_grenade_hud;
+port::HandGrenadeAudio g_hand_grenade_audio;
 float g_pointer_origin_x=0,g_pointer_origin_y=0;
 uint64_t g_pointer_image_sequence=0,g_pointer_view_generation=0;
 std::vector<uint32_t> g_pixels;
@@ -547,6 +645,22 @@ void draw_hitmarkers(ImDrawList& draw, const port::GameViewRect& image) {
     }
 }
 
+port::MenuUpdateBanner g_menu_update;
+
+bool menu_update_visible_in_current_menu() {
+    return !port::menu_open() && !port::coop::native_frontend_visible() &&
+           !ssne::native_movie_presenting() && port::native_menu_mouse_snapshot().main_menu;
+}
+
+// Read the authoritative count for a joining client. The local runtime owns
+// the reserve in single player and when this process hosts the session.
+int local_hand_grenade_ammo() {
+    if (g_net_host || g_net_client || g_coop_spectating) return -1;
+    std::lock_guard lock(g_session_mutex);
+    return g_coop_client ? (g_coop_peer ? g_coop_peer->hand_grenade_ammo() : -1)
+                         : ssne::hand_grenade_ammo();
+}
+
 void draw_game_view() {
     GLuint tex=g_tex,fill=0;
     float factor=g_software_frame_wide;uint64_t image_sequence=g_frame_seq;
@@ -559,6 +673,8 @@ void draw_game_view() {
     const auto image=tex?port::fit_game_view(vp->Pos.x,vp->Pos.y,vp->Size.x,vp->Size.y,factor):port::GameViewRect{};
     if(image.x!=g_pointer_image.x || image.y!=g_pointer_image.y || image.width!=g_pointer_image.width || image.height!=g_pointer_image.height || image.wide!=g_pointer_image.wide || vp->Pos.x!=g_pointer_origin_x || vp->Pos.y!=g_pointer_origin_y)++g_pointer_view_generation;
     g_pointer_image=image;g_pointer_origin_x=vp->Pos.x;g_pointer_origin_y=vp->Pos.y;g_pointer_image_sequence=image_sequence;
+    g_weapon_wheel_view = ssne::native_weapon_wheel_view();
+    trace_mouse_weapon_wheel(image);
     port::set_native_menu_mouse_display(image.wide);
     if(!tex || !image.valid())return;
     const float W=vp->Size.x,H=vp->Size.y,w=image.width,h=image.height;
@@ -573,7 +689,36 @@ void draw_game_view() {
     if (movie) port::draw_movie(*dl, (ImTextureID)(intptr_t)tex, p0.x, p0.y, w, h, rendered_factor, movie);
     else dl->AddImage((ImTextureID)(intptr_t)tex, p0, ImVec2(p0.x + w, p0.y + h));
     dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
-    if (!movie) draw_hitmarkers(*dl, image);
+    if (!movie) {
+        draw_hitmarkers(*dl, image);
+        if (!port::menu_open() && ssne::player_control_active() && !ssne::native_results_presenting()) {
+            g_hand_grenade_hud.draw(*dl, image, g_set.hud_edges, local_hand_grenade_ammo());
+            if ((g_set.damage_numbers || g_set.kill_feed) && !g_coop_spectating &&
+                !ssne::native_cutscene_presenting()) {
+                const bool joining=g_coop_client.load();
+                auto& history=joining ? ssne::combat_hud::replica : ssne::combat_hud::authority;
+                const auto events=history.recent();
+                if(!events.empty()){
+                    std::array<std::string,8> names{};
+                    if(g_set.kill_feed && (joining || g_coop_host)) {
+                        std::lock_guard lock(g_session_mutex);
+                        if(g_coop_server){
+                            for(const auto& person:g_coop_server->participants())
+                                if(person.connected && person.id.slot<names.size())names[person.id.slot]=person.name;
+                        }else if(g_coop_peer){
+                            if(const auto world=g_coop_peer->latest_world())
+                                for(const auto& person:world->players)
+                                    if(person.connected && person.id.slot<names.size())names[person.id.slot]=person.name;
+                        }
+                    }
+                    port::draw_combat_hud(*dl,image,events,g_coop_local_player.load(),
+                                          g_set.damage_numbers,g_set.kill_feed,names,g_hand_grenade_hud.digits());
+                }
+            }
+        }
+    }
+    if (!movie && !port::menu_open() && !g_chat.active())
+        g_weapon_wheel_mouse.draw(*dl, image, g_weapon_wheel_view);
     port::draw_mod_overlay(p0.x,p0.y,w,h);
 }
 
@@ -657,7 +802,6 @@ void update_ports() {
         }
     ssne::set_kbm_port(std::clamp(g_set.kbm_player - 1, 0, 3));
 }
-float g_mouse_dx = 0, g_mouse_dy = 0;
 // SDL can deliver a complete key tap between two held-state snapshots.
 // Preserve its edge separately from the pad's current analog trigger value.
 bool g_keyboard_jump_pressed = false;
@@ -1182,14 +1326,47 @@ void draw_multiplayer_chat() {
 
 #include "multiplayer_qol.inc"
 
-void feed_local_pad(const ssne::PadState& live,int offline_port=0,uint16_t pressed=0) {
+// Mirror only human gameplay requests. Guest world coordinates, native aim
+// corrections, menu directions and the original weapon wheel remain canonical.
+bool mirrored_gameplay_controls(){
+    return ssne::mirrored_levels_active() &&
+        (ssne::player_control_active() || g_coop_spectating.load(std::memory_order_acquire)) &&
+        !port::menu_open() && !g_chat.active() && !port::coop::native_frontend_visible() &&
+        !port::coop::native_lobby_visible() && !ssne::local_pause_menu_open() &&
+        !ssne::local_information_open() && !ssne::native_results_presenting() &&
+        !g_native_guest_presentation.load(std::memory_order_acquire) &&
+        !g_native_pointer_active && !g_presentation_pointer_active;
+}
+uint8_t mirrored_gameplay_axis(uint8_t value){
+    // PAD axes are centered on128. 255-value would turn neutral128 into127.
+    return uint8_t(std::clamp(256-int(value),0,255));
+}
+ssne::PadState mirrored_gameplay_pad(ssne::PadState pad,bool mirrored,int player){
+    if(!mirrored)return pad;
+    const int own=std::clamp(g_set.kbm_player-1,0,3);
+    const auto wheel_ports=g_native_weapon_wheel_ports.load(std::memory_order_acquire);
+    const bool known=player>=0 && player<4 && (wheel_ports&(1u<<(player+8)));
+    const bool wheel=(player>=0 && player<4 && (wheel_ports&(1u<<player))) ||
+        (player==own && (g_weapon_wheel_view.open || g_weapon_wheel_mouse.owns())) ||
+        (!known && (pad.buttons&ssne::PAD_X));
+    if(!wheel){pad.stick_x=mirrored_gameplay_axis(pad.stick_x);pad.cstick_x=mirrored_gameplay_axis(pad.cstick_x);}
+    return pad;
+}
+double mirrored_human_yaw(double yaw,bool mirrored){return mirrored?-yaw:yaw;}
+
+void feed_local_pad(const ssne::PadState& live,int offline_port=0,uint16_t pressed=0,bool sprint=false,bool mirrored=false) {
     std::lock_guard session_lock(g_session_mutex);
 
     auto p=(getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_TEST_DEVICE_INPUT"))?live:scripted_pad(live);
     p=port::coop::native_results_input(p,ssne::native_results_presenting());
     p.buttons|=take_native_menu_pad_pulse();
     if(port::menu_open())p={};
-    if(port::menu_open() || g_chat.active() || ssne::local_pause_menu_open() || ssne::local_information_open() || ssne::native_results_presenting())pressed=0;
+    if(port::menu_open() || g_chat.active() || ssne::local_pause_menu_open() || ssne::local_information_open() || ssne::native_results_presenting()) {
+        pressed=0;
+        sprint=false;
+    }
+    if(!network_game())
+        ssne::set_sprint_held(unsigned(offline_port),sprint && ssne::singleplayer_sprint_enabled());
     if(g_coop_client && g_coop_engine_ready.load(std::memory_order_acquire))g_coop_engine->set_local_ui_pad(p);
     if(port::coop::native_frontend_input(p)){if(g_coop_client && g_coop_engine_ready.load(std::memory_order_acquire))g_coop_engine->set_local_ui_pad({});g_coop_yaw=g_coop_pitch=0;if(g_coop_host)g_coop_server->submit_host_input({});else if(g_coop_client)g_coop_peer->submit_input({});ssne::set_pad(0,{});if(offline_port)ssne::set_pad(offline_port,{});if(g_coop_local_player.load()>0)ssne::set_pad(g_coop_local_player.load(),{});return;}
     // Track edges across scenes: a confirmation held while leaving credits
@@ -1206,6 +1383,9 @@ void feed_local_pad(const ssne::PadState& live,int offline_port=0,uint16_t press
         if(g_coop_host)g_coop_server->submit_host_input(choice);else if(g_coop_peer)g_coop_peer->submit_input(choice);
         return;
     }
+    // Frontend and lobby consumers above see the original pad; compensate
+    // the final device/scripted gameplay value once before local/network use.
+    p=mirrored_gameplay_pad(p,mirrored,offline_port);
     if(g_coop_host || g_coop_client) {
         if(g_coop_host && getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_COOP_TEST_FIRE_READY") && ssne::native_test_fire_requested()){p.trigger_r=255;p.buttons|=ssne::PAD_R;}
         static bool skip_down=false;
@@ -1250,7 +1430,7 @@ void feed_local_pad(const ssne::PadState& live,int offline_port=0,uint16_t press
             }
         }
         skip_down=down;
-        port::coop::ControlInput input;input.pad=p;input.pressed=pressed;
+        port::coop::ControlInput input;input.pad=p;input.pressed=pressed;input.sprint=sprint;
         input.weapon=std::exchange(g_coop_weapon,uint8_t(255));
         if(g_coop_engine_ready.load(std::memory_order_acquire))input.preferences=g_coop_engine->local_preferences();
         input.yaw=int32_t(std::round(std::clamp(g_coop_yaw,-2.,2.)*1000000.));
@@ -1266,12 +1446,16 @@ void feed_local_pad(const ssne::PadState& live,int offline_port=0,uint16_t press
 
 // Device conversion and scripted pads share this dispatcher. In particular,
 // neutral releases must reach the frontend after the network role is cleared.
-void route_local_pads(const std::array<ssne::PadState,4>& pads,uint16_t pressed=0){
+void route_local_pads(const std::array<ssne::PadState,4>& pads,uint16_t pressed=0,bool sprint=false,bool mirrored=false){
     std::lock_guard session_lock(g_session_mutex);
     const bool network=network_game();const int own=std::clamp(g_set.kbm_player-1,0,3);
     for(int port=0;port<4;++port){
-        if(port==own && (network || g_native_frontend_enabled))feed_local_pad(pads[port],port,pressed);
-        else if(!network){ssne::set_pad(port,pads[port]);if(port==own && (pressed&ssne::PAD_L))ssne::queue_native_jump_press(unsigned(port));}
+        if(port==own && (network || g_native_frontend_enabled))feed_local_pad(pads[port],port,pressed,sprint,mirrored);
+        else if(!network){
+            ssne::set_sprint_held(unsigned(port),false);
+            ssne::set_pad(port,mirrored_gameplay_pad(pads[port],mirrored,port));
+            if(port==own && (pressed&ssne::PAD_L))ssne::queue_native_jump_press(unsigned(port));
+        }
     }
 }
 
@@ -1302,10 +1486,11 @@ void queue_test_key_events(SDL_Window* window){
 
 void update_input(float dt) {
     const bool keyboard_jump_press=std::exchange(g_keyboard_jump_pressed,false);
-    if(getenv("SSNE_TEST_HIDDEN") && !getenv("SSNE_TEST_DEVICE_INPUT")){std::array<ssne::PadState,4> pads{};pads[std::clamp(g_set.kbm_player-1,0,3)]=(port::menu_open() || g_chat.active())?ssne::PadState{}:scripted_pad({});route_local_pads(pads);return;}
+    if(getenv("SSNE_TEST_HIDDEN") && !getenv("SSNE_TEST_DEVICE_INPUT")){std::array<ssne::PadState,4> pads{};pads[std::clamp(g_set.kbm_player-1,0,3)]=(port::menu_open() || g_chat.active())?ssne::PadState{}:scripted_pad({});route_local_pads(pads,0,false,mirrored_gameplay_controls());return;}
     apply_virtual_autopress();
     update_ports();
     if (port::menu_open() || g_chat.active()) {
+        cancel_mouse_weapon_wheel();
         cancel_keyboard_jump();ssne::mod_aim_input(false,false);g_coop_yaw=g_coop_pitch=0;  // the game gets neutral controllers while the menu is open
         g_mouse_dx = g_mouse_dy = 0;
         g_wheel[0] = g_wheel[1] = WheelPulse{};
@@ -1346,6 +1531,9 @@ void update_input(float dt) {
     std::array<Uint8,SDL_NUM_SCANCODES> chat_filtered_keys{};
     std::copy_n(live_keys,SDL_NUM_SCANCODES,chat_filtered_keys.data());
     for(unsigned code=0;code<SDL_NUM_SCANCODES;++code)if(g_chat_key_suppressed[code])chat_filtered_keys[code]=0;
+    if (g_menu_update.active() && menu_update_visible_in_current_menu() &&
+        !(SDL_GetModState() & (KMOD_SHIFT | KMOD_CTRL | KMOD_ALT | KMOD_GUI)))
+        chat_filtered_keys[SDL_SCANCODE_TAB] = 0;
     const Uint8* k=chat_filtered_keys.data();
     Uint32 presentation_buttons=g_presentation_mouse_buttons;
     if(g_presentation_pointer_active)for(unsigned i=0;i<2;++i)if(g_presentation_click[i].step(dt))presentation_buttons|=SDL_BUTTON(i?SDL_BUTTON_RIGHT:SDL_BUTTON_LEFT);
@@ -1353,6 +1541,10 @@ void update_input(float dt) {
     if(test_devices && getenv("SSNE_NATIVE_MOUSE_COMMAND") && g_presentation_pointer_active)mb|=presentation_buttons;
     if(g_native_pointer_active && !(test_devices && !getenv("SSNE_NATIVE_MOUSE_COMMAND")))mb=0;
     mb&=~g_chat_mouse_suppressed;
+    if (g_weapon_wheel_mouse.owns() && g_weapon_wheel_view.open && (mb & SDL_BUTTON(SDL_BUTTON_LEFT)))
+        g_weapon_wheel_mouse.suppress_left = true;
+    if (g_weapon_wheel_mouse.suppress_left)
+        mb &= ~SDL_BUTTON(SDL_BUTTON_LEFT);
     // Text events own keyboard editing; held letters must not also move native menu focus.
     bool kb_ok = !ImGui::GetIO().WantCaptureKeyboard && !port::coop::native_frontend_text_active();
     bool wheel_on[2] = {g_wheel[0].step(dt), g_wheel[1].step(dt)};
@@ -1413,35 +1605,63 @@ void update_input(float dt) {
         if (wheel_on[1]) kbm.ly += 1;
         if (wheel_on[0]) kbm.ly -= 1;
     }
-    // Weapon wheel: holding X opens the game's weapon wheel after WeaponWheelDelay (0.25 s, base.cfg), which by
-    // default pauses the game, and the wheel picks the weapon in the main stick's direction. A key / mouse hold of X
-    // that starts in gameplay keeps X pressed until it is released (the pause would otherwise end player control and
-    // hand the mouse buttons to the menus), and after the delay the mouse steers a virtual main stick instead of the
-    // view: move towards a weapon, release the key / button to take it. Only on foot: in vehicles X does other things
-    // and the main stick drives.
-    static bool wheel_hold = false, x_was_down = false;
-    static float wheel_t = 0, wheel_vx = 0, wheel_vy = 0;
-    bool x_down = false, x_fresh = false;  // fresh: not a button that only captured the mouse / was held over
-    for (const port::Bind& b : g_set.kb[port::ACT_X]) {
-        if (b.type == port::Bind::KEY && kb_ok && b.code > 0 && b.code < SDL_NUM_SCANCODES && k[b.code]) x_down = x_fresh = true;
+    // A keyboard or mouse X hold owns the pointer until the original wheel
+    // consumes the X release. Native controller input follows its usual path.
+    auto& wheel_mouse = g_weapon_wheel_mouse;
+    const auto& wheel = g_weapon_wheel_view;
+    static bool x_was_down = false;
+    bool x_down = false, x_fresh = false;
+    for (const auto& b : g_set.kb[port::ACT_X]) {
+        if (b.type == port::Bind::KEY && kb_ok && b.code > 0 && b.code < SDL_NUM_SCANCODES && k[b.code])
+            x_down = x_fresh = true;
         if (b.type == port::Bind::MOUSE && (mb & SDL_BUTTON(b.code))) {
             x_down = true;
-            if (!(held_mouse & SDL_BUTTON(b.code))) x_fresh = true;
+            x_fresh |= !(held_mouse & SDL_BUTTON(b.code));
         }
     }
-    if (!x_down) wheel_hold = false;
-    else if (!x_was_down && x_fresh && ssne::mouse_aim_active()) { wheel_hold = true; wheel_t = 0; wheel_vx = wheel_vy = 0; }
+
+    if (wheel_mouse.closing && !wheel.open) {
+        wheel_mouse.closing = false;
+        ssne::set_native_weapon_wheel_pointer(false, -1);
+    }
+    const bool pointer_allowed = (g_focused || test_devices) && g_pointer_fixture_focused &&
+        !g_coop_spectating && !g_native_guest_presentation && !g_native_pointer_active &&
+        !ssne::local_pause_menu_open() && !ssne::local_information_open() &&
+        !ssne::native_results_presenting() && !ssne::player_in_vehicle();
+    if (!pointer_allowed || (!wheel.open && wheel_mouse.opened && wheel_mouse.holding))
+        cancel_mouse_weapon_wheel();
+    if (pointer_allowed && wheel.available && !wheel.open && !wheel_mouse.owns() &&
+        !x_was_down && x_fresh && control && ssne::mouse_aim_active()) {
+        wheel_mouse.begin();
+        g_wheel[0] = g_wheel[1] = WheelPulse{};
+        ssne::set_native_weapon_wheel_pointer(true, -1);
+    }
     x_was_down = x_down;
-    if (wheel_hold) { act[port::ACT_X] = 1; wheel_t += dt; }
-    const bool wheel_mouse = wheel_hold && wheel_t >= 0.25f && g_mouse_captured;
-    if (wheel_mouse) {
-        constexpr float kRadius = 100.f;  // mouse counts to full tilt; also how far back a change of mind takes
-        wheel_vx += g_mouse_dx;
-        wheel_vy -= g_mouse_dy;
-        float len = std::hypot(wheel_vx, wheel_vy);
-        if (len > kRadius) { wheel_vx *= kRadius / len; wheel_vy *= kRadius / len; len = kRadius; }
-        if (len > kRadius * 0.35f) { kbm.lx += wheel_vx / len; kbm.ly += wheel_vy / len; }
+
+    const int clicked_weapon = std::exchange(wheel_mouse.clicked_weapon, -1);
+    const bool click_on_weapon = clicked_weapon >= 0 && wheel.open;
+    if (wheel_mouse.holding && wheel.open) {
+        wheel_mouse.opened = true;
+        wheel_mouse.move(g_pointer_image, g_mouse_dx, g_mouse_dy);
+        wheel_mouse.hovered = click_on_weapon ? clicked_weapon : wheel_mouse.hit(g_pointer_image, wheel);
+        ssne::set_native_weapon_wheel_pointer(true, wheel_mouse.hovered);
+    }
+    if (wheel_mouse.holding && (!x_down || click_on_weapon)) {
+        wheel_mouse.holding = false;
+        wheel_mouse.closing = wheel.open;
+        if (!wheel_mouse.closing) ssne::set_native_weapon_wheel_pointer(false, -1);
+        else if (g_coop_client)
+            g_coop_weapon = uint8_t(wheel_mouse.hovered < 0 ? 31 : wheel_mouse.hovered);
+    }
+    // A click ends the wheel even while the opening key is still held.
+    if (wheel_mouse.holding) act[port::ACT_X] = 1;
+    else if (wheel_mouse.closing || (wheel_mouse.opened && x_down)) act[port::ACT_X] = 0;
+    if (!x_down && !wheel_mouse.owns()) wheel_mouse.opened = false;
+    hide_desktop_weapon_wheel_cursor(wheel_mouse.visible(wheel));
+
+    if (wheel_mouse.owns() && wheel.open) {
         g_mouse_dx = g_mouse_dy = 0;
+        act[port::ACT_R] = 0;
     }
     for (int i = 0; i < kPadSlots; i++)
         if (g_pads[i] && slot_player(i) >= 0) pad_input(g_pads[i], players[slot_player(i)], control, held_pad_jump[i]);
@@ -1454,15 +1674,18 @@ void update_input(float dt) {
     static bool weapon_was[9] = {};
     for (int i = 0; i < 9; i++) {
         bool on = act[port::ACT_WEAPON1 + i] >= 0.5f;
-        if(on && !weapon_was[i] && ssne::player_control_active()){
+        if(on && !weapon_was[i] && !wheel_mouse.owns() && ssne::player_control_active()){
             if(network_game())g_coop_weapon=uint8_t(16+i);else ssne::weapon_select_group(i);
         }
         weapon_was[i] = on;
     }
+    const bool mirrored=mirrored_gameplay_controls();
+    const bool mirrored_mouse=mirrored && !wheel.open && !wheel_mouse.owns();
     if (g_mouse_captured && g_set.mouse_look && g_set.mouse_aim && ssne::player_control_active() && !ssne::player_in_vehicle()) {
         // Direct aim: mouse counts -> radians, applied to the player's view by the runtime (no C-stick).
         const double kr = 0.0012 * g_set.mouse_sens;
-        if(network_game()){g_coop_yaw+=g_mouse_dx*kr;g_coop_pitch+=(g_set.mouse_invert_y?g_mouse_dy:-g_mouse_dy)*kr;}else ssne::mouse_aim_add(g_mouse_dx*kr,(g_set.mouse_invert_y?g_mouse_dy:-g_mouse_dy)*kr);
+        const double yaw=mirrored_human_yaw(g_mouse_dx*kr,mirrored_mouse);
+        if(network_game()){g_coop_yaw+=yaw;g_coop_pitch+=(g_set.mouse_invert_y?g_mouse_dy:-g_mouse_dy)*kr;}else ssne::mouse_aim_add(yaw,(g_set.mouse_invert_y?g_mouse_dy:-g_mouse_dy)*kr);
     } else if (g_mouse_captured && g_set.mouse_look) {
         // Mouse motion drives the C-stick (menus, or direct aim off); scaled per frame so speed doesn't depend on frame rate.
         float sens = 0.02f * g_set.mouse_sens;
@@ -1471,6 +1694,8 @@ void update_input(float dt) {
         kbm.cy += g_set.mouse_invert_y ? dy : -dy;
     }
     ssne::mod_aim_input((mb & SDL_BUTTON(SDL_BUTTON_RIGHT))!=0,g_mouse_captured && control && !port::menu_open() && !ImGui::GetIO().WantCaptureMouse);
+    // Native-world aim corrections are already signed toward the target;
+    // only the human mouse delta above is reflected.
     if(network_game()){double yaw=0,pitch=0;ssne::mod_take_netplay_aim(yaw,pitch);g_coop_yaw+=yaw;g_coop_pitch+=pitch;}
     g_mouse_dx = g_mouse_dy = 0;
     std::array<ssne::PadState,4> pads;
@@ -1479,7 +1704,48 @@ void update_input(float dt) {
         if (p == 0) apply_autopress(ps);
         pads[p]=ps;
     }
-    route_local_pads(pads,jump_tap?ssne::PAD_L:0);
+    const auto& local_pad = pads[std::clamp(g_set.kbm_player - 1, 0, 3)];
+    g_weapon_wheel_routed_fire = (local_pad.buttons & ssne::PAD_R) || local_pad.trigger_r > 128;
+    const bool sprint=control && !wheel_mouse.owns() && ssne::player_control_active() &&
+                      !ssne::player_in_vehicle() && act[port::ACT_SPRINT]>=.5f;
+    route_local_pads(pads,jump_tap?ssne::PAD_L:0,sprint,mirrored);
+}
+
+bool handle_hand_grenade_event(const SDL_Event& event) {
+    port::Bind input;
+    if (event.type == SDL_KEYDOWN && !event.key.repeat &&
+        !(event.key.keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)))
+        input = port::Bind::key(event.key.keysym.scancode);
+    else if (event.type == SDL_MOUSEBUTTONDOWN)
+        input = port::Bind::mouse(event.button.button);
+    else if (event.type == SDL_MOUSEWHEEL && event.wheel.y)
+        input = port::Bind::wheel(event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event.wheel.y : event.wheel.y);
+    else return false;
+
+    const auto& bindings = g_set.kb[port::ACT_HAND_GRENADE];
+    if (std::find(std::begin(bindings), std::end(bindings), input) == std::end(bindings) ||
+        !(g_focused || getenv("SSNE_TEST_HIDDEN")) || port::menu_open() ||
+        g_chat.active() || g_weapon_wheel_mouse.owns() || port::coop::native_frontend_text_active() ||
+        ImGui::GetIO().WantCaptureKeyboard || g_presentation_pointer_active ||
+        !ssne::player_control_active() || ssne::player_in_vehicle() ||
+        ssne::native_results_presenting() || local_hand_grenade_ammo() < 0) return false;
+    std::lock_guard lock(g_session_mutex);
+    if (g_coop_client && g_coop_peer) g_coop_peer->request_hand_grenade();
+    else ssne::request_hand_grenade();
+    return true;
+}
+
+void sync_hand_grenade_audio() {
+    static uint32_t previous_sequence = 0;
+    static int previous_remote_count = -1;
+    const auto sequence = ssne::hand_grenade_sound_sequence();
+    bool thrown = sequence != previous_sequence;
+    previous_sequence = sequence;
+    const int remote_count = g_coop_client && ssne::player_control_active() &&
+        !ssne::native_results_presenting() ? local_hand_grenade_ammo() : -1;
+    thrown |= remote_count >= 0 && previous_remote_count == remote_count + 1;
+    previous_remote_count = remote_count;
+    if (thrown) g_hand_grenade_audio.play(port::HandGrenadeAudio::Cue::Throw);
 }
 
 // ---------------------------------------------------------------- audio
@@ -1487,6 +1753,7 @@ void update_input(float dt) {
 // drift slightly, so the callback keeps the FIFO between ~40 and ~200 ms: it skips ahead when too much is queued
 // and re-buffers a little after an underrun.
 std::atomic<int> g_volume{100};
+std::atomic<int> g_hand_grenade_sfx_volume{100};
 std::atomic<bool> g_muted{false};
 SDL_AudioDeviceID g_audio_dev = 0;
 
@@ -1515,6 +1782,7 @@ void audio_callback(void*, Uint8* stream, int len) {
     buffering = false;
     uint32_t got = ssne::audio_pull(out, frames);
     if (got < frames) buffering = true;
+    g_hand_grenade_audio.mix(out, frames, g_hand_grenade_sfx_volume.load(std::memory_order_relaxed));
     int vol = g_muted ? 0 : g_volume.load();
     if (vol != 100)
         for (uint32_t i = 0; i < frames * 2; i++) out[i] = int16_t(std::clamp(int32_t(out[i]) * vol / 100, -32768, 32767));
@@ -1978,6 +2246,7 @@ void apply_settings(SDL_Window* win) {
     ssne::gpu_renderer_set_anisotropy(g_set.anisotropy);
     ssne::set_frame_limit(g_set.fps_limit);
     ssne::set_fov(float(g_set.fov));
+    ssne::set_wide_angle_comfort(unsigned(g_set.wide_angle_comfort));
     ssne::set_skip_intros(g_set.skip_intros);
     g_volume = g_set.volume;
     g_muted = g_set.muted;
@@ -2043,7 +2312,11 @@ int main(int argc, char** argv) {
     bool hd_scale_override = false;
     for(int i=1;i<argc;++i) {
         std::string a=argv[i];
-        if(a=="--user-dir"){
+        if (a == "--menu-update" && i + 4 < argc) {
+            g_menu_update.configure(argv[i + 1], argv[i + 2], argv[i + 3], argv[i + 4]);
+            i += 4;
+        }
+        else if(a=="--user-dir"){
             if(i+1>=argc || !*argv[i+1]){fprintf(stderr,"Missing user directory.\n");return 1;}
             const auto directory=std::filesystem::absolute(std::filesystem::u8path(argv[++i]),layout_error);
             if(!layout_error)std::filesystem::create_directories(directory,layout_error);
@@ -2475,7 +2748,12 @@ int main(int argc, char** argv) {
     port::initialize_crosshair_renderer(asset_directory);
     port::update_crosshair_renderer(g_set);
     SDL_StartTextInput();
+    const auto hand_grenade_profile = std::filesystem::u8path(base_dir);
+    g_hand_grenade_hud.load(hand_grenade_profile);
+    g_hand_grenade_audio.load(hand_grenade_profile);
+    ssne::configure_hand_grenade_model(hand_grenade_profile);
     open_audio();
+    ssne::set_hand_grenade_sound_override(g_audio_dev && g_hand_grenade_audio.has(port::HandGrenadeAudio::Cue::Throw));
     std::thread(watchdog).detach();
     ssne::spawn_guest_thread([data_dir] { guest_main(data_dir); });  // never returns (game loop)
 
@@ -2521,6 +2799,8 @@ int main(int argc, char** argv) {
         flush_native_invitation_clipboard();
         sync_chat_session();
         sync_multiplayer_qol();
+        sync_hand_grenade_audio();
+        g_hand_grenade_sfx_volume.store(g_set.sfx_volume,std::memory_order_relaxed);
         sync_native_mouse_mode();
         SDL_Event e;
         bool changed = false;  // settings changed by hotkeys/menu this frame
@@ -2535,8 +2815,11 @@ int main(int argc, char** argv) {
                 if (slot >= 0) g_last_pad = g_pads[slot];
             }
             ImGui_ImplSDL2_ProcessEvent(&e);
+            if(handle_mouse_weapon_wheel_event(e))continue;
+            if(handle_hand_grenade_event(e))continue;
             if(handle_multiplayer_qol_event(e))continue;
             if(handle_chat_event(e))continue;
+            if (g_menu_update.active() && g_menu_update.handle(e, menu_update_visible_in_current_menu())) continue;
             if(handle_native_mouse_event(e))continue;
             switch (e.type) {
             case SDL_QUIT: quit = true; break;
@@ -2646,10 +2929,13 @@ int main(int argc, char** argv) {
                 }
                 break;
             case SDL_MOUSEMOTION:
-                if (g_mouse_captured) { g_mouse_dx += float(e.motion.xrel); g_mouse_dy += float(e.motion.yrel); }
+                if (g_mouse_captured || g_weapon_wheel_mouse.owns()) {
+                    g_mouse_dx += float(e.motion.xrel);
+                    g_mouse_dy += float(e.motion.yrel);
+                }
                 break;
             case SDL_MOUSEWHEEL:
-                if (!port::menu_open() && e.wheel.y != 0) {
+                if (!port::menu_open() && !g_weapon_wheel_mouse.owns() && e.wheel.y != 0) {
                     int dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
                     WheelPulse& w = g_wheel[dy > 0 ? 1 : 0];
                     w.pending = std::min(w.pending + std::abs(dy), 4);  // don't queue a long burst
@@ -2666,7 +2952,7 @@ int main(int argc, char** argv) {
                 close_pad(e.cdevice.which);
                 break;
             case SDL_WINDOWEVENT:
-                if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) { cancel_keyboard_jump();g_chat.close();g_chat_restore_capture=false;g_chat_key_suppressed.fill(false);g_chat_mouse_suppressed=0;cancel_native_mouse();release_mouse();g_focused=false; }
+                if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) { cancel_mouse_weapon_wheel();g_weapon_wheel_mouse.suppress_left=false;cancel_keyboard_jump();g_chat.close();g_chat_restore_capture=false;g_chat_key_suppressed.fill(false);g_chat_mouse_suppressed=0;cancel_native_mouse();release_mouse();g_focused=false; }
                 if (e.window.event == SDL_WINDOWEVENT_MOVED || e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
                     e.window.event == SDL_WINDOWEVENT_MAXIMIZED || e.window.event == SDL_WINDOWEVENT_RESTORED)
                     remember_window(win);
@@ -2759,6 +3045,10 @@ int main(int argc, char** argv) {
         flush_crosshair_test_imgui();
         ImGui::NewFrame();
         draw_game_view();
+        if (g_menu_update.configured())
+            g_menu_update.draw(*ImGui::GetForegroundDrawList(), g_pointer_image,
+                g_set.game_language>=0 ? unsigned(g_set.game_language) : port::native_crosshair_language(),
+                menu_update_visible_in_current_menu());
         draw_multiplayer_chat();
         draw_multiplayer_qol();
         port::menu_ui::set_language(g_set.game_language>=0?unsigned(g_set.game_language):port::native_crosshair_language());
@@ -2958,6 +3248,7 @@ int main(int argc, char** argv) {
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     SDL_GL_MakeCurrent(win, nullptr);
+    g_hand_grenade_hud.clear();
     SDL_GL_DeleteContext(gl);
     SDL_DestroyWindow(win);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);

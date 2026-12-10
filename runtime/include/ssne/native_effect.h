@@ -48,6 +48,16 @@ struct NativeBulletImpact {uint64_t sequence=0;std::array<uint32_t,5> tags{};std
 // the firing camera for that owner's local view; unowned world streaks use0.
 struct NativeBulletTrail {uint64_t sequence=0;uint32_t mask=UINT32_MAX;std::array<float,6> vectors{};std::array<float,13> view{};};
 std::optional<std::array<float,12>> replica_bullet_trail_view(uint32_t proxy);
+bool install_native_bullet_trails();
+std::optional<std::array<float,3>> native_owner_tracer_target(uint32_t proxy,uint32_t actor);
+bool install_native_weapon_casings();
+std::optional<float> native_owner_casing_age(uint32_t proxy,uint32_t actor);
+struct ReplicaSirianChargeEffects {
+    uint32_t owner=0;
+    std::array<uint32_t,4> proxies{};
+};
+void set_replica_sirian_charge_effects(const ReplicaSirianChargeEffects&);
+bool replica_owns_sirian_charge_effect(uint32_t proxy,uint32_t actor);
 // Original flame particle state, excluding all guest pointers and list links.
 // tags: mode, emitter index, view mask, collision kind, collision enabled.
 // values: position3, velocity3, collision point3, normal3, scale, age, max age,
@@ -70,6 +80,7 @@ struct NativeWeaponBeam {uint64_t sequence=0;unsigned slot=0,weapon=8,hand=0,fla
 struct NativeFeedbackEvent {uint64_t sequence=0;uint32_t kind=0,code=0,variant=0;std::array<float,12> values{};};
 bool validate_native_feedback(const NativeFeedbackEvent&,std::string&);
 bool play_native_feedback(PPCContext&,const NativeFeedbackEvent&,std::string&);
+void play_native_weapon_pickup_sound(PPCContext&,uint32_t actor);
 struct NativeEventProducerSnapshot {
     uint64_t epoch=0;
     std::array<uint64_t,11> cursors{};

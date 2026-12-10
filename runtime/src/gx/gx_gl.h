@@ -52,6 +52,7 @@ enum : GLenum {
     FRAMEBUFFER = 0x8D40, READ_FRAMEBUFFER = 0x8CA8, DRAW_FRAMEBUFFER = 0x8CA9, COLOR_ATTACHMENT0 = 0x8CE0,
     DEPTH_ATTACHMENT = 0x8D00, DEPTH_STENCIL_ATTACHMENT = 0x821A, FRAMEBUFFER_COMPLETE = 0x8CD5,
     ARRAY_BUFFER = 0x8892, ELEMENT_ARRAY_BUFFER = 0x8893, STREAM_DRAW = 0x88E0, DYNAMIC_DRAW = 0x88E8,
+    MAP_WRITE_BIT = 0x0002, MAP_INVALIDATE_BUFFER_BIT = 0x0008,
     FRAGMENT_SHADER = 0x8B30, VERTEX_SHADER = 0x8B31, COMPILE_STATUS = 0x8B81, LINK_STATUS = 0x8B82,
     INFO_LOG_LENGTH = 0x8B84,
     FUNC_ADD = 0x8006, FUNC_REVERSE_SUBTRACT = 0x800B,
@@ -147,6 +148,8 @@ enum : GLenum {
 #define SSNE_GL_OPTIONAL_FUNCS(X)                                                                               \
     X(void, TexSubImage2D, (GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h,                 \
                             GLenum fmt, GLenum type, const void* data))                                        \
+    X(void*, MapBufferRange, (GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access)) \
+    X(GLboolean, UnmapBuffer, (GLenum target))                                                                    \
     X(void, SamplerParameterf, (GLuint s, GLenum pname, GLfloat v))                                             \
     X(void, TexImage2DMultisample, (GLenum target, GLsizei samples, GLenum ifmt, GLsizei w, GLsizei h,           \
                                     GLboolean fixed))                                                           \

@@ -228,12 +228,54 @@ void stop_native_session(PPCContext& c){
     if(native_card_lease){ssne::exi_end_client_session();native_card_lease=false;}
     ssne::native_party_leave_network();ssne::netplay_set_local_player(0);g_coop_local_player=0;
     ssne::set_authoritative_gameplay(false);ssne::gpu_set_nonblocking_frames(false);ssne::mouse_aim_set_multiplayer(false);ssne::gpu_renderer_set_player_views(false);
-    for(unsigned slot=0;slot<8;++slot){ssne::set_pad(slot,{});ssne::native_party_set_input(slot,{});if(slot<4)ssne::set_pad_connected(slot,slot==0 || g_set.pad_player[slot]>0);}
+    ssne::set_coop_sprint_enabled(false);
+    apply_native_regeneration_rule(false);
+    ssne::combat_hud::replica.reset();
+    ssne::set_mirrored_levels_enabled(false);
+    for(unsigned slot=0;slot<8;++slot){
+        ssne::set_sprint_held(slot,false);
+        ssne::set_pad(slot,{});
+        ssne::native_party_set_input(slot,{});
+        if(slot<4)ssne::set_pad_connected(slot,slot==0 || g_set.pad_player[slot]>0);
+    }
     g_states_dir=native_offline_states;native_session_owned=false;
     if(running)port::coop::native_frontend_return_main();
     if(running && !in_menu && !port::coop::queue_native_offline_menu(c,why))log_line("[native-session-menu-error] "+why);
     log_line("[native-session-stop] returned_to_offline=1");
 }
+bool session_regeneration=false, profile_regeneration=false;
+port::coop::HealthRegeneration health_regeneration;
+
+void apply_native_singleplayer_rules() {
+    const auto rules=port::coop::native_profile_rules();
+    ssne::set_singleplayer_hand_grenades_enabled(rules.hand_grenades);
+    ssne::set_singleplayer_sprint_enabled(rules.sprint);
+    ssne::set_mirrored_levels_enabled(rules.mirrored_levels);
+    ssne::set_enemy_multiplier(rules.enemies);
+    ssne::set_ammo_rules(rules.capacity,rules.pickups);
+    profile_regeneration=rules.regeneration;
+    health_regeneration.reset();
+}
+
+void apply_native_regeneration_rule(bool enabled) {
+    if(session_regeneration!=enabled)health_regeneration.reset();
+    session_regeneration=enabled;
+    if(g_coop_server)g_coop_server->set_regeneration_enabled(enabled);
+}
+
+void apply_native_mirrored_levels_rule(bool enabled) {
+    ssne::set_mirrored_levels_enabled(enabled);
+    if(g_coop_server)g_coop_server->set_mirrored_levels_enabled(enabled);
+}
+void apply_native_sprint_rule(bool enabled) {
+    ssne::set_coop_sprint_enabled(enabled);
+    if(g_coop_server)g_coop_server->set_sprint_enabled(enabled);
+}
+void apply_native_hand_grenade_rule(bool enabled) {
+    ssne::set_coop_hand_grenades_enabled(enabled);
+    if (g_coop_server) g_coop_server->set_hand_grenades_enabled(enabled);
+}
+
 std::string start_native_session_impl(bool hosting,const port::coop::FrontendEndpoint& endpoint,const port::coop::FrontendRoom* room){
     std::lock_guard lock(g_session_mutex);
     if(g_coop_host || g_coop_client || native_connecting)return "already active";
@@ -259,6 +301,10 @@ std::string start_native_session_impl(bool hosting,const port::coop::FrontendEnd
                 native_invitation=std::move(invitation);
             }
             ssne::set_ammo_rules(preferences.capacity,preferences.pickups);ssne::set_enemy_multiplier(preferences.enemies);
+            apply_native_hand_grenade_rule(preferences.hand_grenades);
+            apply_native_sprint_rule(preferences.sprint);
+            apply_native_regeneration_rule(preferences.regeneration);
+            apply_native_mirrored_levels_rule(preferences.mirrored_levels);
             g_lan_addresses=port::netplay::local_ipv4_addresses();g_coop_host=true;
             // Creating an invitation starts its server/transport only. Native
             // setup owns a separate, explicit action on the invitation page.
@@ -296,6 +342,7 @@ void setup_native_frontend(const std::string& data){
     }
     if(native_offline_states.ends_with("coop/"))native_offline_states.resize(native_offline_states.size()-5);
     port::coop::NativeFrontendServices callbacks;
+    callbacks.entering_singleplayer=apply_native_singleplayer_rules;
     callbacks.request_quit=[](){native_quit_requested.store(true,std::memory_order_release);};
     callbacks.options_path=g_settings_path+".multiplayer";
     callbacks.shared_options=[](){
@@ -303,9 +350,23 @@ void setup_native_frontend(const std::string& data){
         const auto world=g_coop_peer->latest_world();if(!world)return rules;
         for(auto [key,out]:{std::pair{"Session.EnemyMultiplier",&rules.enemies},std::pair{"Session.AmmoCapacity",&rules.capacity},std::pair{"Session.AmmoPickupMultiplier",&rules.pickups}})
             if(auto i=world->mission.find(key);i!=world->mission.end())if(const auto n=std::get_if<int64_t>(&i->second)) *out=unsigned(*n);
+        if (const auto i=world->mission.find("Session.HandGrenades.Enabled"); i!=world->mission.end())
+            if (const auto enabled=std::get_if<int64_t>(&i->second)) rules.hand_grenades=*enabled!=0;
+        rules.sprint=port::coop::sprint_enabled(*world);
+        rules.regeneration=port::coop::regeneration_enabled(*world);
+        rules.mirrored_levels=port::coop::mirrored_levels_enabled(*world);
         return rules;
     };
-    callbacks.set_rules=[](const port::coop::MultiplayerOptions& rules){if(g_coop_host){ssne::set_ammo_rules(rules.capacity,rules.pickups);ssne::set_enemy_multiplier(ssne::native_survival_enabled()?1:rules.enemies);}};
+    callbacks.set_rules=[](const port::coop::MultiplayerOptions& rules) {
+        std::lock_guard lock(g_session_mutex);
+        if (!g_coop_host) return;
+        ssne::set_ammo_rules(rules.capacity,rules.pickups);
+        ssne::set_enemy_multiplier(ssne::native_survival_enabled()?1:rules.enemies);
+        apply_native_hand_grenade_rule(rules.hand_grenades);
+        apply_native_sprint_rule(rules.sprint);
+        apply_native_regeneration_rule(rules.regeneration);
+        apply_native_mirrored_levels_rule(rules.mirrored_levels);
+    };
     callbacks.active=[](){return bool(g_coop_host || g_coop_client);};callbacks.host=[](){return g_coop_host.load();};callbacks.connecting=[](){return native_connecting;};
     callbacks.afk=[](){
         if(g_coop_host && g_coop_server){const auto status=g_coop_server->status();const auto people=g_coop_server->participants();return status.player.slot<people.size() && people[status.player.slot].afk;}
@@ -404,6 +465,35 @@ void setup_native_frontend(const std::string& data){
     port::install_native_menu_mouse();
     if(g_coop_host)advertise_native_session();
 }
+void update_health_regeneration() {
+    using Clock=std::chrono::steady_clock;
+    const auto now=Clock::now();
+    static auto previous=now;
+    const float elapsed=std::chrono::duration<float>(now-previous).count();
+    previous=now;
+    const bool host=g_coop_host.load();
+    if(g_coop_client || !(host?session_regeneration:profile_regeneration) ||
+       mem_read32(ssne::game_address(0x802DB0E0u))!=4 ||
+       (!host && mem_read32(ssne::game_address(0x802DB1BCu))!=0) || ssne::native_results_presenting()) {
+        health_regeneration.reset();
+        return;
+    }
+    if(ssne::paused() || ssne::native_cutscene_presenting() ||
+       (!host && (port::coop::native_frontend_visible() || ssne::local_pause_menu_open() || ssne::local_information_open())))return;
+    const auto roster=host?ssne::native_party_capacity():1u;
+    const auto registry=ssne::native_party_registry();
+    for(unsigned slot=0;slot<std::min(roster,8u);++slot){
+        const auto actor=mem_read32(registry+slot*4);
+        const bool active=actor>=0x80000000u && actor<=ssne::guest_ram_end()-0x790u &&
+            mem_read32(actor+0x48)==ssne::game_address(0x802121E8u) &&
+            !mem_read32(actor+0x328) && ssne::native_party_actor_occupied(actor) &&
+            !ssne::native_party_spawn_waiting(actor);
+        const float health=active?u2f(mem_read32(actor+0xCC)):0.f;
+        const float updated=health_regeneration.step(slot,active?actor:0,health,elapsed);
+        if(active && updated>health)mem_write32(actor+0xCC,f2u(updated));
+    }
+}
+
 void session_frontend_frame(PPCContext& c,uint64_t frame){
     native_safe_context=&c;native_current_frame=frame;
     if(native_invitation_overlay_copy_requested.load(std::memory_order_acquire)){
@@ -440,6 +530,18 @@ void session_frontend_frame(PPCContext& c,uint64_t frame){
         }
     }
     port::coop::native_frontend_frame(c);
+    // Compare scene transitions on the guest thread. Profile I/O is only needed
+    // when gameplay starts or resumes from an original frontend scene.
+    static bool was_in_solo_scene = false;
+    const bool in_solo_scene = !g_coop_host && !g_coop_client &&
+        mem_read32(ssne::game_address(0x802DB0E0u)) == 4;
+    if (in_solo_scene && !was_in_solo_scene) apply_native_singleplayer_rules();
+    was_in_solo_scene = in_solo_scene;
+    update_health_regeneration();
+    if(g_coop_client && g_coop_peer) {
+        const auto world=g_coop_peer->latest_world();
+        ssne::set_mirrored_levels_enabled(world && port::coop::mirrored_levels_enabled(*world));
+    }
     publish_native_mouse_presentation();
     port::consume_native_menu_pointer(c);
     if(getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_DEV_NATIVE_MENU") && !ssne::perf::fixture_quiet.load(std::memory_order_relaxed)){

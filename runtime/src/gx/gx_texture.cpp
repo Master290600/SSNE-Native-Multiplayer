@@ -11,12 +11,15 @@
 #include "hd_crosshair_atlas.h"
 #include "hd_hud_font.h"
 #include "ssne/gx_gpu.h"
+#include "ssne/hand_grenade_hud_atlas.h"
 #include "ssne/movie_presentation.h"
 #include "ssne/ppc_context.h"
 
 namespace ssne::gx {
 
 namespace {
+
+std::shared_ptr<const std::vector<uint32_t>> original_hud_digits;
 
 inline uint32_t rgba(uint32_t r, uint32_t g_, uint32_t b, uint32_t a) { return r | (g_ << 8) | (b << 16) | (a << 24); }
 inline uint32_t exp5(uint32_t v) { return (v << 3) | (v >> 2); }
@@ -426,6 +429,11 @@ const Texture* get_texture(int map) {
         }
         if (prompt_candidate_size(w, h) && levels == 0) {
             if (t->pack_candidate) t->hd_prompt_key = hd::pal_prompt_atlas_key(w, h, t->rgba);
+            if (t->hd_prompt_key && std::string_view(t->hd_prompt_key) == "gx1_512x256_afbcfe0d247780c8.tga" &&
+                !std::atomic_load_explicit(&original_hud_digits, std::memory_order_relaxed)) {
+                std::atomic_store_explicit(&original_hud_digits,
+                    std::make_shared<const std::vector<uint32_t>>(t->rgba), std::memory_order_release);
+            }
             key.variant = prompt_apply(*t, key.sample);
         }
         it = cache.insert_or_assign(key, std::move(t)).first;
@@ -437,6 +445,10 @@ const Texture* get_texture(int map) {
 } // namespace ssne::gx
 
 namespace ssne {
+std::shared_ptr<const std::vector<uint32_t>> hand_grenade_digit_atlas() {
+    return std::atomic_load_explicit(&gx::original_hud_digits, std::memory_order_acquire);
+}
+
 void gx_stage_weapon_effect_texture(uint32_t address, unsigned w, unsigned h, uint32_t fmt) {
     gx::stage_weapon_texture(address, w, h, fmt);
 }

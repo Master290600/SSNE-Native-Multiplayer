@@ -5,6 +5,7 @@
 #pragma once
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace updater {
 
@@ -21,6 +22,11 @@ bool is_newer_version(const std::string& candidate, const std::string& installed
 // Fetches the latest release. True with `r` filled if it is newer than this launcher and has a package for this
 // OS; false otherwise (error set only if the check itself failed).
 bool check(Release& r, std::string& error);
+
+// Shares one periodic feed result between the launcher and the game menu.
+bool check_cached(const std::string& base_dir, Release& r, std::string& error);
+void append_menu_arguments(std::vector<std::string>& args, const std::string& base_dir,
+                           const std::string& skip_version);
 
 // Validates the whole extracted package before any installed file is replaced.
 bool validate_package(const std::string& base_dir, const std::string& incoming_dir, std::string& error);

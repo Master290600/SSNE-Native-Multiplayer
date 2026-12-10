@@ -103,6 +103,12 @@ struct Stream {
     }
     void queue(std::vector<uint8_t> frame){transmit=std::move(frame);sent=0;last_progress=milliseconds();}
 };
+bool read_sprint_rule(const WorldState& world) {
+    const auto setting=world.mission.find(sprint_enabled_key);
+    if(setting==world.mission.end())return false;
+    const auto* enabled=std::get_if<int64_t>(&setting->second);
+    return enabled && *enabled==1;
+}
 bool control_valid(const ControlInput& c) {
     return !(c.pad.buttons&~uint16_t(0x1F7F)) && !(c.pressed&~uint16_t(0x1F7F)) &&
         c.yaw>=-2000000 && c.yaw<=2000000 && c.pitch>=-2000000 && c.pitch<=2000000 && (c.weapon==255 || c.weapon<32) && std::all_of(c.preferences.begin(),c.preferences.end(),[](auto n){return n==255 || n<=3;});
@@ -125,9 +131,27 @@ void merge_input(ControlInput& stored,const ControlInput& next) {
     auto pitch=std::clamp(int64_t(stored.pitch)+next.pitch,int64_t(-2000000),int64_t(2000000));
     auto edges=uint16_t(stored.pressed|next.pressed|(next.pad.buttons&~stored.pad.buttons));
     auto weapon=next.weapon==255?stored.weapon:next.weapon;
+    const bool hand_grenade=stored.hand_grenade || next.hand_grenade;
     stored=next;stored.yaw=int32_t(yaw);stored.pitch=int32_t(pitch);stored.pressed=edges;stored.weapon=weapon;
+    stored.hand_grenade=hand_grenade;
 }
-void drain_transients(ControlInput& c){c.yaw=c.pitch=0;c.pressed=0;c.weapon=255;}
+void drain_transients(ControlInput& c){c.yaw=c.pitch=0;c.pressed=0;c.weapon=255;c.hand_grenade=false;}
+int read_hand_grenade_ammo(const WorldState& world,PlayerId owner) {
+    if (!owner.generation || owner.slot>=world.players.size()) return -1;
+    const auto& player=world.players[owner.slot];
+    if (player.id!=owner || !player.connected || !player.ready || player.afk || player.spectator ||
+        !world.entities.contains(player.character)) return -1;
+    if (const auto option=world.mission.find(hand_grenades_enabled_key); option!=world.mission.end()) {
+        const auto enabled=std::get_if<int64_t>(&option->second);
+        if (!enabled || *enabled!=1) return -1;
+    }
+    const auto found=world.mission.find(hand_grenade_reserves_key);
+    if (found==world.mission.end()) return -1;
+    const auto reserves=std::get_if<std::vector<int64_t>>(&found->second);
+    if (!reserves || reserves->size()>world.players.size() || owner.slot>=reserves->size()) return -1;
+    const auto count=(*reserves)[owner.slot];
+    return count>=0 && count<=10 ? int(count) : -1;
+}
 bool selected_custom_map(const WorldState& world,const CustomMapRequest& request) {
     if(world.epoch!=request.epoch || selected_custom_map_alias(world)!=request.alias)return false;
     const auto string_is=[&](const char* key,const std::string& value){const auto it=world.mission.find(key);return it!=world.mission.end() && std::get_if<std::string>(&it->second) && std::get<std::string>(it->second)==value;};
@@ -203,6 +227,8 @@ struct AuthoritativeServer::Impl {
     std::array<PlayerId,max_players> bots{};
     std::array<unsigned,max_players> bot_skills{};
     unsigned match_player_limit=8;
+    std::optional<bool> hand_grenades_enabled;
+    bool sprint_allowed=false, mirrored_levels=false, regeneration=false;
     bool lobby_open=true;
     uint8_t lobby_ready_mask=0,spectator_lock_mask=0;
     uint64_t lobby_ready_token=1;
@@ -256,6 +282,13 @@ struct AuthoritativeServer::Impl {
         world->mission["Session.Lobby.Open"]=int64_t(lobby_open);
         world->mission["Session.Lobby.ReadyMask"]=int64_t(lobby_ready_mask);
         world->mission["Session.Lobby.ReadyToken"]=std::bit_cast<int64_t>(lobby_ready_token);
+        world->mission[sprint_enabled_key]=int64_t(sprint_allowed);
+        world->mission["Session.MirroredLevels.Enabled"]=int64_t(mirrored_levels);
+        world->mission["Session.Regeneration.Enabled"]=int64_t(regeneration);
+        if (hand_grenades_enabled) {
+            world->mission[hand_grenades_enabled_key]=int64_t(*hand_grenades_enabled);
+            if (!*hand_grenades_enabled) world->mission.erase(hand_grenade_reserves_key);
+        }
         // Input acknowledgements must describe this captured pose. Taking
         // controls happens BEFORE native simulation; votes/joins must not pair
         // those newer acknowledgements with the previous frame's camera.
@@ -388,8 +421,15 @@ struct AuthoritativeServer::Impl {
         case wire::Message::Input: {
             const auto epoch=r.u64(),sequence=r.u64();auto input=read_control(r);
             const auto fire_pressed=r.done()?0:r.u64();
+            const auto grenade=r.done()?0:r.u8();
+            const auto sprint=r.done()?0:r.u8();
+            if(grenade>1 || sprint>1)return false;
+            input.sprint=sprint==1 && sprint_allowed;
             if(!r.done() || !sequence || !control_valid(input) || fire_pressed>sequence)return false;
             if(epoch<body->epoch)return true;if(epoch!=body->epoch)return false;
+            // The one-byte extension is negotiated by the current world.
+            input.hand_grenade=grenade==1 && hand_grenades_enabled.value_or(true) &&
+                read_hand_grenade_ammo(*published,peer.id)>0;
             auto& old=controls[peer.id.slot];if(sequence<=old.sequence)return true;
             old.sequence=sequence;old.received=milliseconds();old.fire_pressed=fire_pressed;merge_input(old.input,input);return true;
         }
@@ -400,9 +440,11 @@ struct AuthoritativeServer::Impl {
             for(unsigned i=0;i<count;++i){
                 ssne::NativeMovementCommand command;command.sequence=r.u64();
                 command.stick_x=int8_t(r.u8());command.stick_y=int8_t(r.u8());
-                const auto jump=r.u8();command.jump_pressed=jump!=0;
+                const auto flags=r.u8();
+                command.jump_pressed=(flags&1u)!=0;
+                command.sprint=(flags&2u)!=0 && sprint_allowed;
                 command.yaw=std::bit_cast<float>(r.u32());
-                if(jump>1 || !valid_movement_command(command))return false;
+                if(flags>3 || !valid_movement_command(command))return false;
                 batch.push_back(command);
             }
             if(!r.done())return false;
@@ -742,6 +784,54 @@ void AuthoritativeServer::clear_custom_map_package(){auto& p=*impl_;std::lock_gu
 void AuthoritativeServer::fail_custom_map_package(uint64_t epoch,const std::string& alias,const std::string& error){auto& p=*impl_;std::lock_guard lock(p.mutex);if(p.published->epoch!=epoch || selected_custom_map_alias(*p.published)!=alias)return;p.custom_map_package.reset();p.custom_map_epoch=0;p.custom_map_failed_epoch=epoch;p.custom_map_failed_alias=alias;p.custom_map_failure=error.empty()?"Host custom map package is unavailable.":error.substr(0,256);}
 void AuthoritativeServer::lobby_ready(bool ready){auto& p=*impl_;std::lock_guard lock(p.mutex);if(!p.lobby_open || !p.state.connected || p.stopping || !p.authority.participant(p.state.player))return;const auto mask=uint8_t(1u<<p.state.player.slot);const auto next=uint8_t(ready?p.lobby_ready_mask|mask:p.lobby_ready_mask&~mask);if(next!=p.lobby_ready_mask){p.lobby_ready_mask=next;p.rebuild();}}
 void AuthoritativeServer::reset_lobby_readiness(){auto& p=*impl_;std::lock_guard lock(p.mutex);if(!p.lobby_open || !p.state.connected || p.stopping)return;p.reset_lobby_votes();p.rebuild();}
+void AuthoritativeServer::set_hand_grenades_enabled(bool enabled) {
+    auto& p=*impl_;
+    std::lock_guard lock(p.mutex);
+    if (p.hand_grenades_enabled==enabled) return;
+    p.hand_grenades_enabled=enabled;
+    if (!enabled) for (auto& control : p.controls) control.input.hand_grenade=false;
+    ++p.publication_serial;
+    p.rebuild();
+}
+bool sprint_enabled(const WorldState& world) {return read_sprint_rule(world);}
+void AuthoritativeServer::set_sprint_enabled(bool enabled) {
+    auto& p=*impl_;
+    std::lock_guard lock(p.mutex);
+    if(p.sprint_allowed==enabled)return;
+    p.sprint_allowed=enabled;
+    if(!enabled)for(auto& control:p.controls)control.input.sprint=false;
+    ++p.publication_serial;
+    p.rebuild();
+}
+bool regeneration_enabled(const WorldState& world) {
+    const auto setting=world.mission.find("Session.Regeneration.Enabled");
+    const auto* enabled=setting==world.mission.end()?nullptr:std::get_if<int64_t>(&setting->second);
+    return enabled && *enabled==1;
+}
+
+void AuthoritativeServer::set_regeneration_enabled(bool enabled) {
+    auto& p=*impl_;
+    std::lock_guard lock(p.mutex);
+    if(p.regeneration==enabled)return;
+    p.regeneration=enabled;
+    ++p.publication_serial;
+    p.rebuild();
+}
+
+bool mirrored_levels_enabled(const WorldState& world) {
+    const auto setting=world.mission.find("Session.MirroredLevels.Enabled");
+    if(setting==world.mission.end())return false;
+    const auto* enabled=std::get_if<int64_t>(&setting->second);
+    return enabled && *enabled==1;
+}
+void AuthoritativeServer::set_mirrored_levels_enabled(bool enabled) {
+    auto& p=*impl_;
+    std::lock_guard lock(p.mutex);
+    if(p.mirrored_levels==enabled)return;
+    p.mirrored_levels=enabled;
+    ++p.publication_serial;
+    p.rebuild();
+}
 bool AuthoritativeServer::begin_lobby_game(){auto& p=*impl_;std::lock_guard lock(p.mutex);if(!p.lobby_open || !p.state.connected || p.stopping)return false;for(const auto& person:p.authority.participants())if(person.connected && (!(p.lobby_ready_mask&(1u<<person.id.slot)) || p.lobby_ready_owners[person.id.slot]!=person.id))return false;p.lobby_open=false;p.lobby_ready_mask=0;p.rebuild();return true;}
 bool AuthoritativeServer::cancel_lobby_game(){auto& p=*impl_;std::lock_guard lock(p.mutex);const auto phase=p.body->mission.find("Session.NativePhase");if(p.lobby_open || !p.state.connected || p.stopping || phase==p.body->mission.end() || phase->second!=Property(std::string("menu")))return false;p.lobby_open=true;p.reset_lobby_votes();p.rebuild();return true;}
 std::vector<ConnectionEvent> AuthoritativeServer::take_events() {
@@ -971,7 +1061,7 @@ bool AuthoritativeServer::cancel_spectator_activation(PlayerId id){
 bool AuthoritativeServer::set_spectator_lock(uint8_t mask){auto& p=*impl_;std::lock_guard lock(p.mutex);if(mask&~((1u<<p.state.capacity)-1u))return false;p.authority.set_spectator_lock(mask);const auto accepted=p.authority.spectator_lock_mask();if(accepted!=p.spectator_lock_mask){const auto changed=accepted^p.spectator_lock_mask;p.spectator_lock_mask=accepted;for(unsigned i=0;i<max_players;++i)if(changed&(1u<<i))p.controls[i].input={};++p.publication_serial;p.rebuild();}return true;}
 uint8_t AuthoritativeServer::voluntary_spectator_mask()const{auto& p=*impl_;std::lock_guard lock(p.mutex);return p.voluntary_spectators();}
 CommandResult AuthoritativeServer::host_skip(uint64_t sequence,uint64_t scene){auto& p=*impl_;std::lock_guard lock(p.mutex);auto result=p.authority.request_skip(p.state.player,sequence,scene);if(result==CommandResult::Applied)p.rebuild();return result;}
-void AuthoritativeServer::submit_host_input(ControlInput input){if(!control_valid(input))return;auto& p=*impl_;std::lock_guard lock(p.mutex);if(!p.state.connected)return;auto& state=p.controls[p.state.player.slot];merge_input(state.input,input);++state.sequence;state.received=milliseconds();}
+void AuthoritativeServer::submit_host_input(ControlInput input){input.hand_grenade=false;if(!control_valid(input))return;auto& p=*impl_;std::lock_guard lock(p.mutex);if(!p.state.connected)return;auto& state=p.controls[p.state.player.slot];merge_input(state.input,input);++state.sequence;state.received=milliseconds();}
 void AuthoritativeServer::disconnect(PlayerId id){auto& p=*impl_;std::lock_guard lock(p.mutex);if(id==p.state.player)return;if(p.authority.leave(id)){p.controls[id.slot]={};++p.publication_serial;p.rebuild();}}
 bool AuthoritativeServer::send_chat(const std::string& text){
     auto& p=*impl_;std::lock_guard lock(p.mutex);const auto* sender=p.authority.participant(p.state.player);
@@ -1028,6 +1118,7 @@ struct AuthoritativeClient::Impl {
         ssne::NativeMovementCommand command;command.yaw=movement_yaw;
         command.stick_x=int8_t(int(local_control.input.pad.stick_x)-128);
         command.stick_y=int8_t(int(local_control.input.pad.stick_y)-128);
+        command.sprint=local_control.input.sprint && read_sprint_rule(*world);
         movement_history.advance(now,command,local_control.jump_pressed);
     }
     std::deque<std::vector<uint8_t>> commands,chat_outgoing;
@@ -1212,7 +1303,11 @@ struct AuthoritativeClient::Impl {
                 if(state.connected && sent_input!=input_sequence) {
                     std::vector<uint8_t> data;put64(data,world->epoch);put64(data,input_sequence);append_control(data,pending);
                     // Hosts before local effects still receive the original protocol-71 packet.
-                    if(world->mission.contains(local_weapon_key))put64(data,local_control.fire_pressed);
+                    const bool grenade=pending.hand_grenade && read_hand_grenade_ammo(*world,state.player)>0;
+                    const bool sprint=pending.sprint && read_sprint_rule(*world);
+                    if(grenade || sprint || world->mission.contains(local_weapon_key))put64(data,local_control.fire_pressed);
+                    if(grenade || sprint)data.push_back(grenade);
+                    if(sprint)data.push_back(1);
                     const auto input_frame=packet(wire::Message::Input,std::move(data));
                     stream.transmit.insert(stream.transmit.end(),input_frame.begin(),input_frame.end());
                     stream.last_progress=milliseconds();
@@ -1232,7 +1327,9 @@ struct AuthoritativeClient::Impl {
                             put64(data,identity.token);put32(data,uint32_t(batch.size()));
                             for(const auto& command:batch){
                                 put64(data,command.sequence);data.push_back(uint8_t(command.stick_x));
-                                data.push_back(uint8_t(command.stick_y));data.push_back(command.jump_pressed);
+                                data.push_back(uint8_t(command.stick_y));
+                                data.push_back(uint8_t(command.jump_pressed) |
+                                               (command.sprint && read_sprint_rule(*world)?2u:0u));
                                 put32(data,std::bit_cast<uint32_t>(command.yaw));
                             }
                             const auto frame=packet(wire::Message::MovementSteps,std::move(data));
@@ -1311,7 +1408,26 @@ PredictedLook AuthoritativeClient::predicted_look(uint64_t epoch,uint64_t ack,do
 void AuthoritativeClient::clear_predicted_look(){std::lock_guard lock(impl_->mutex);impl_->look_history.reset(impl_->world->epoch);}
 void AuthoritativeClient::ready(uint64_t epoch){std::lock_guard lock(impl_->mutex);std::vector<uint8_t> bytes;put64(bytes,epoch);impl_->enqueue(wire::Message::Ready,std::move(bytes));}
 void AuthoritativeClient::lobby_ready(bool ready){std::lock_guard lock(impl_->mutex);auto token=impl_->world->epoch;if(const auto it=impl_->world->mission.find("Session.Lobby.ReadyToken");it!=impl_->world->mission.end())if(const auto value=std::get_if<int64_t>(&it->second))token=std::bit_cast<uint64_t>(*value);std::vector<uint8_t> bytes;put64(bytes,token);bytes.push_back(ready);impl_->enqueue(wire::Message::LobbyReady,std::move(bytes));}
+bool AuthoritativeClient::request_hand_grenade() {
+    auto& p=*impl_;
+    std::lock_guard lock(p.mutex);
+    const auto& world=*p.world;
+    if(!p.state.connected || read_hand_grenade_ammo(world,p.state.player)<=0) return false;
+    if(!p.pending.hand_grenade) {
+        p.pending.hand_grenade=true;
+        p.look_history.append(world.epoch,++p.input_sequence,0,0);
+    }
+    return true;
+}
+int AuthoritativeClient::hand_grenade_ammo() const {
+    const auto& p=*impl_;
+    std::lock_guard lock(p.mutex);
+    return p.state.connected ? read_hand_grenade_ammo(*p.world,p.state.player) : -1;
+}
 void AuthoritativeClient::submit_input(ControlInput input){
+    // The local press is latched only by request_hand_grenade(). Continuous
+    // pad/mouse/weapon submission must not repeat or cancel that command.
+    input.hand_grenade=false;
     if(!control_valid(input))return;
     auto& p=*impl_;
     std::lock_guard lock(p.mutex);
@@ -1359,6 +1475,7 @@ std::vector<ssne::NativeMovementCommand> AuthoritativeClient::movement_commands(
     if(p.local_control.epoch==identity.epoch && now-p.local_control.sampled_at<=.25){
         command.stick_x=int8_t(int(p.local_control.input.pad.stick_x)-128);
         command.stick_y=int8_t(int(p.local_control.input.pad.stick_y)-128);
+        command.sprint=p.local_control.input.sprint && read_sprint_rule(*p.world);
     }
     p.movement_history.advance(now,command,p.local_control.jump_pressed);
     return p.movement_history.after(completed);

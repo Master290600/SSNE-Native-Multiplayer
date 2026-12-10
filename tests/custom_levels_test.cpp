@@ -418,6 +418,27 @@ int main(int argc, char **argv) {
     u(boot, 0x42c, table.size());
     write(original / "sys/boot.bin", boot);
     run(original, root / "synthetic", a);
+    const auto catalog = scan(root / "synthetic/CustomLevels");
+    const auto cache_root = root / "CampaignCacheRegression";
+    const auto first_key = prepared_cache_path(cache_root, original, catalog);
+    const auto first = prepare_data(original, catalog, first_key);
+    check(first.data_dir != original, "Existing custom catalog uses a prepared cache");
+    const auto relative = fs::path("files/Levels/Rlevel1_1.ssw");
+    const auto loose_map = original / relative;
+    const auto replacement = loose_map.parent_path() / "campaign-edit.pending";
+    const auto edited = ssw(7);
+    check(edited.size() == a.size(), "Campaign test uses a same-size map edit");
+    write(replacement, edited);
+    fs::last_write_time(replacement, fs::last_write_time(loose_map) + std::chrono::seconds(1));
+    fs::remove(loose_map);
+    fs::rename(replacement, loose_map);
+    check(read(original / "sys/fst.bin") == table, "Campaign edit leaves the on-disk FST alone");
+    const auto second_key = prepared_cache_path(cache_root, original, catalog);
+    check(second_key != first_key, "Campaign edit creates a fresh custom data cache");
+    const auto second = prepare_data(original, catalog, second_key);
+    check(read(first.data_dir / relative) == a &&
+              read(second.data_dir / relative) == edited,
+          "Both cache revisions keep the correct campaign level bytes");
     unsigned owned = 0;
     if (argc > 1) {
       const auto data = fs::u8path(argv[1]);

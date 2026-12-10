@@ -17,7 +17,7 @@
 namespace ssne::gx {
 
 namespace {
-constexpr uint32_t kVersion = 7;  // 2: copies into part of an earlier copy; 3: GPU vertex processing;
+constexpr uint32_t kVersion = 8;  // 2: copies into part of an earlier copy; 3: GPU vertex processing;
                                   // 4: dst_col; 5: canvas_fitted; 6: netricsa; 7: rocket ammo in GpuState
 
 template <class T> void put(FILE* f, const T& v) { fwrite(&v, sizeof(T), 1, f); }
@@ -99,6 +99,7 @@ void gpu_capture_frame_to(const GpuFrame& fr, const std::string& path) {
         put(f, uint8_t(1));
 #endif
         put(f, c.base_copy_id); put(f, c.base_w); put(f, c.base_h); put(f, c.dst_row); put(f, c.dst_col);
+        if(c.type==GpuCmd::WIDE_ANGLE){put(f,c.wide_angle_tan_half_x);put(f,c.wide_angle_strength);}
     }
     put(f, uint32_t(fr.vtx.size()));
     fwrite(fr.vtx.data(), 1, fr.vtx.size(), f);
@@ -151,7 +152,7 @@ std::unique_ptr<GpuFrame> gpu_load_captured_frame(const std::string& path, std::
     fr->cmds.resize(nc);
     for (GpuCmd& c : fr->cmds) {
         uint8_t type, cu, au, zu, half, zsnap;
-        get(f, type);
+        if(!get(f,type) || type>(ver>=8?GpuCmd::WIDE_ANGLE:GpuCmd::COPY_XFB))return fail("invalid command");
         c.type = GpuCmd::Type(type);
         get(f, c.state); get(f, c.vtx_off); get(f, c.stride); get(f, c.ntex); get(f, c.vcount); get(f, c.idx_first);
         get(f, c.idx_count);
@@ -165,6 +166,8 @@ std::unique_ptr<GpuFrame> gpu_load_captured_frame(const std::string& path, std::
 #endif
         if (ver >= 2) { get(f, c.base_copy_id); get(f, c.base_w); get(f, c.base_h); get(f, c.dst_row); }
         if (ver >= 4) get(f, c.dst_col);
+        if(c.type==GpuCmd::WIDE_ANGLE && (!get(f,c.wide_angle_tan_half_x) || !get(f,c.wide_angle_strength)))
+            return fail("truncated wide-angle pass");
     }
     uint32_t nv;
     get(f, nv);

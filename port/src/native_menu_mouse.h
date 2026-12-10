@@ -22,6 +22,7 @@ struct NativeMenuPointerEvent {
 struct NativeMenuMouseSnapshot {
     bool active=false;
     bool has_surface=false;
+    bool main_menu=false;
     uint64_t surface_generation=0, geometry_generation=0;
 };
 void queue_native_menu_pointer(const NativeMenuPointerEvent&);

@@ -1,3 +1,4 @@
+#include "ssne/native_movement_step.h"
 #include <string_view>
 // High-level emulation: loading the game and replacing Dolphin SDK functions with native code.
 #include <atomic>
@@ -27,8 +28,10 @@
 #include "ssne/scheduler.h"
 #include "ssne/runtime.h"
 #include "ssne/weapon_groups.h"
+#include "ssne/native_weapon_wheel.h"
 #include "ssne/native_render_list.h"
 #include "ssne/native_effect.h"
+#include "ssne/native_gas_view.h"
 #include "ssne/performance.h"
 #include "ssne/gx_gpu.h"
 #include "ssne/gx.h"
@@ -52,6 +55,7 @@
 #include "ssne/host_frame_dispatch.h"
 #include "ssne/native_entity.h"
 #include "native_held_pistol_winding.h"
+#include "hand_grenade_render.h"
 
 namespace ssne {
 namespace gx { bool hud_edges(); }
@@ -344,6 +348,8 @@ void publish_frame_aspect(float factor, bool zoom) {
     g_frame_factor = factor;
     g_frame_zoom = zoom;
 }
+thread_local bool g_first_person_scene_view=false;
+
 float effective_widescreen(const PPCContext& ctx) {
     const bool frontend=mem_read32(game_address(0x802DB0E0u))==3;
     if(frontend || g_netplay_active){
@@ -360,7 +366,8 @@ float effective_widescreen(const PPCContext& ctx) {
         publish_frame_aspect(g_widescreen.load(), g_frame_zoom.load());
         return overlay_player_projection(ctx) ? g_widescreen.load() : 1.f;
     }
-    bool gameplay = now_ms() - g_last_gameplay_ms.load() < 400 && (g_control_hooks.load() < 2 || g_player_control.load());
+    const bool gameplay = g_first_person_scene_view ||
+        (now_ms() - g_last_gameplay_ms.load() < 400 && (g_control_hooks.load() < 2 || g_player_control.load()));
     float f = gameplay ? g_widescreen.load() : 1.0f;
     // Zoomed in, the scope overlay is laid out for 4:3: the GPU recorder keeps it round (see note_hud).
     bool zoom = gameplay && zoomed_in();
@@ -373,13 +380,28 @@ float effective_widescreen(const PPCContext& ctx) {
 // Gameplay field of view (FOV slider). The scene camera (8014C090) builds its projections from these call
 // sites; the first-person weapon (8014CDF0) keeps its own. 0 = the game's own FOV (63 degrees vertical).
 std::atomic<float> g_fov{0.0f};
+std::atomic<unsigned> g_wide_angle_comfort{0};
+struct WideAngleWorldView {
+    float strength=0.f;
+    float tan_half_x=0.f,tan_half_y=0.f;
+};
+thread_local WideAngleWorldView g_wide_angle_view;
+// The native underwater scene branch divides the camera FOV by 0.75.
+// Undo that lens change only for the player's scene projection.
+float first_person_scene_fov(const PPCContext& ctx,float fovy) {
+    if(g_first_person_scene_view)
+        for(const auto caller:g_ver->cam_lr)
+            if(ctx.lr==caller+0x98u)return fovy*.75f;
+    return fovy;
+}
 // Widens (or narrows) the game's vertical FOV by the ratio of the chosen FOV to the default, applied to the
 // tangent so the game's own zooms keep their proportions.
 float adjust_fov(const PPCContext& ctx, float fovy) {
     if(g_netplay_active) return fovy;
     float target = g_fov.load();
     if (target <= 0 || !scene_camera_caller(ctx.lr)) return fovy;
-    if (g_level_overlay ? !overlay_player_projection(ctx) : now_ms() - g_last_gameplay_ms.load() >= 400) return fovy;
+    if (!g_first_person_scene_view &&
+        (g_level_overlay ? !overlay_player_projection(ctx) : now_ms() - g_last_gameplay_ms.load() >= 400)) return fovy;
     constexpr float d2r = 0.017453292f;
     float k = std::tan(0.5f * target * d2r) / std::tan(0.5f * kGameFov * d2r);
     float out = 2.0f * std::atan(std::tan(0.5f * fovy * d2r) * k) / d2r;
@@ -399,21 +421,28 @@ float game_tanf(PPCContext& ctx, float x) {
 
 // C_MTXPerspective(Mtx44 m, f32 fovY, f32 aspect, f32 n, f32 f)  @ 801BA874
 void hle_MTXPerspective(PPCContext& ctx) {
+    const auto scene_fov=first_person_scene_fov(ctx,float(ctx.ps0[1]));
     if (static const char* tp = getenv("SSNE_TRACE_PROJ"); tp) {
         static const int every = std::max(1, atoi(tp));
         static std::map<uint32_t, int> seen;
         if (seen[ctx.lr]++ % every == 0)
-            fprintf(stdout, "[proj] persp from %08X aspect %.3f fovy %.2f (x%d)\n", ctx.lr, ctx.ps0[2], ctx.ps0[1], seen[ctx.lr]);
+            fprintf(stdout, "[proj] persp from %08X aspect %.3f fovy %.2f (x%d) scene=%.2f effective=%.2f first_person=%u comfort=%.2f\n",
+                    ctx.lr, ctx.ps0[2], ctx.ps0[1], seen[ctx.lr],scene_fov,adjust_fov(ctx,scene_fov),unsigned(g_first_person_scene_view),g_wide_angle_view.strength);
     }
     uint32_t m = ctx.r[3];
-    if (scene_camera_caller(ctx.lr) && ctx.ps0[1] < kGameFov - 0.5 &&
+    if (scene_camera_caller(ctx.lr) && scene_fov < kGameFov - 0.5f &&
         (!g_level_overlay || overlay_player_projection(ctx))) g_cam_zoom_ms = now_ms();
     float aspect = float(ctx.ps0[2]) * effective_widescreen(ctx), n = float(ctx.ps0[3]), f = float(ctx.ps0[4]);
-    float fovy = adjust_fov(ctx, float(ctx.ps0[1]));
+    float fovy = adjust_fov(ctx, scene_fov);
     float half = sda2_float(ctx, -0x44B0), d2r = sda2_float(ctx, -0x44AC);  // 0.5, pi/180
     float one = sda2_float(ctx, -0x44C0), zero = sda2_float(ctx, -0x44B8), mone = sda2_float(ctx, -0x44B4);
     float angle = d2r * (half * fovy);
     float cot = one / game_tanf(ctx, angle);
+    if(g_wide_angle_view.strength>0.f && scene_camera_caller(ctx.lr) && m==0x802922E0u &&
+       cot>0.f && std::isfinite(cot)) {
+        g_wide_angle_view.tan_half_x=aspect/cot;
+        g_wide_angle_view.tan_half_y=1.f/cot;
+    }
     float tmp = one / (f - n);
     float r[16] = {cot / aspect, zero, zero, zero,  zero, cot, zero, zero,
                    zero, zero, -n * tmp, -(f * n) * tmp,  zero, zero, mone, zero};
@@ -425,7 +454,7 @@ void hle_MTXLightPerspective(PPCContext& ctx) {
     if (getenv("SSNE_TRACE_PROJ")) { static std::map<uint32_t, int> seen; if (seen[ctx.lr]++ % 600 == 0) fprintf(stdout, "[proj] light from %08X aspect %.3f fovy %.1f (x%d)\n", ctx.lr, ctx.ps0[2], ctx.ps0[1], seen[ctx.lr]); }
     uint32_t m = ctx.r[3];
     float aspect = float(ctx.ps0[2]) * effective_widescreen(ctx);
-    float fovy = adjust_fov(ctx, float(ctx.ps0[1]));
+    float fovy = adjust_fov(ctx, first_person_scene_fov(ctx,float(ctx.ps0[1])));
     float sS = float(ctx.ps0[3]), sT = float(ctx.ps0[4]), tS = float(ctx.ps0[5]), tT = float(ctx.ps0[6]);
     float half = sda2_float(ctx, -0x4518), d2r = sda2_float(ctx, -0x4504);
     float one = sda2_float(ctx, -0x4520), zero = sda2_float(ctx, -0x451C), mone = sda2_float(ctx, -0x4508);
@@ -635,6 +664,8 @@ uint32_t g_port_player[4] = {};  // the player each controller port played in it
 int64_t g_port_player_ms[4] = {};
 std::atomic<uint8_t> g_view_rocket_ammo_mode{0};
 
+#include "native_weapon_wheel.inc"
+
 struct NativeJumpFrame {
     uint32_t actor=0,bank=0,action=0,mode=0,saved_pressed=0;
     unsigned slot=8;
@@ -736,6 +767,7 @@ void hle_player_update(PPCContext& ctx) {
     g_vehicle_input.observe(port,vehicle_actor_driving(player,g_netplay_active.load()),now_ms());
     if(!g_netplay_active)publish_vehicle_presentation();
     if (!(vehicle>=0x80000000u && vehicle<0x81800000u) && g_weapon_owned && g_weapon_has_ammo && port == g_kbm_port.load()) weapon_keys(ctx, player, port);
+    refresh_native_wheel_equipped(player);
 }
 
 void install_vehicle_detector() {
@@ -934,22 +966,33 @@ std::function<void(PPCContext&)> g_game_render_begin,g_game_render_end;
 uint64_t g_game_tick_number=0;
 PPCFunc g_original_tick=nullptr;
 void observe_game_tick(PPCContext& ctx) { if(g_game_tick_observer)g_game_tick_observer(ctx,++g_game_tick_number); }
-uint32_t g_vehicle_frame_samples = 0;
-int16_t g_vehicle_frame_cursor_offset = 0;
+uint32_t g_frame_time_samples = 0;
+int16_t g_frame_time_cursor_offset = 0;
 void advance_game_clock(PPCContext& ctx, PPCFunc original) {
     ssne_call_original(ctx, game_address(0x8015544Cu), original);
     const int limit = g_frame_limit.load(std::memory_order_relaxed);
-    if (!g_vehicle_frame_samples || (limit > 0 && limit <= 60) ||
-        g_vehicle_presentation_blocked || !g_vehicle_input.any(now_ms())) return;
+    if (!g_frame_time_samples || (limit > 0 && limit <= 60)) return;
 
-    // The native clock has just written the elapsed duration and advanced its
-    // ring cursor. Move the car by this frame's duration: averaging adjacent
-    // frames makes it lurch when short and long presentation intervals alternate.
-    const uint32_t next = mem_read32(ctx.r[13] + g_vehicle_frame_cursor_offset);
-    if (next >= 5) return;
-    const uint32_t last = next == 0 ? 4 : next - 1;
-    const float dt = u2f(mem_read32(g_vehicle_frame_samples + 4 * last));
-    if (dt > 0 && dt <= .1f) ctx.ps0[1] = ctx.ps1[1] = dt;
+    if (!g_vehicle_presentation_blocked && g_vehicle_input.any(now_ms())) {
+        // Vehicle input needs the current duration for its suspension step.
+        const uint32_t next = mem_read32(ctx.r[13] + g_frame_time_cursor_offset);
+        if (next >= 5) return;
+        const uint32_t last = next == 0 ? 4 : next - 1;
+        const float dt = u2f(mem_read32(g_frame_time_samples + 4 * last));
+        if (dt > 0 && dt <= .1f) ctx.ps0[1] = ctx.ps1[1] = dt;
+        return;
+    }
+
+    if (mem_read32(game_address(0x802DB0E0u)) != 4) return;
+    // At high FPS the median discards the longer frame durations repeatedly.
+    // The mean smooths the same five bounded samples and preserves elapsed time.
+    float total = 0.f;
+    for (unsigned i = 0; i < 5; ++i) {
+        const float dt = u2f(mem_read32(g_frame_time_samples + i * sizeof(float)));
+        if (!(dt > 0.f && dt <= .1f)) return;
+        total += dt;
+    }
+    ctx.ps0[1] = ctx.ps1[1] = total / 5.f;
 }
 void hle_game_tick(PPCContext& ctx){observe_game_tick(ctx);advance_game_clock(ctx,g_original_tick);}
 uint64_t g_netplay_tick = 0;
@@ -1031,6 +1074,7 @@ void hle_authoritative_player_update(PPCContext& ctx) {
         const auto vehicle=mem_read32(actor+0x6C4);
         g_vehicle_input.observe(int(slot),vehicle_actor_driving(actor,true),now_ms());
         if(!(vehicle>=0x80000000u && vehicle<guest_ram_end()) && g_weapon_owned && g_weapon_has_ammo)weapon_keys(ctx,actor,int(slot));
+        refresh_native_wheel_equipped(actor);
     }
 }
 PPCFunc g_authoritative_freeze_original=nullptr,g_authoritative_release_original=nullptr;
@@ -1550,6 +1594,119 @@ void install_perf_native_probes(){
 // Mark only explicit native render transactions. Unhooked single-player and
 // all work outside them keep the legacy live getters, including MP -> SP.
 thread_local unsigned g_gx_decode_scope_depth=0;
+std::atomic<bool> g_mirrored_levels_enabled{false};
+std::atomic<bool> g_mirrored_hooks_ready{false};
+thread_local bool g_mirror_world_pass=false;
+
+void set_mirror_world_pass(bool mirrored) {
+    if(mirrored==g_mirror_world_pass)return;
+    g_mirror_world_pass=mirrored;
+    if(mirrored || g_gx_decode_scope_depth)
+        gx_mark_decode_context(capture_gx_decode_context());
+    else
+        gx_clear_decode_context();
+}
+
+class MirrorWorldScope {
+    bool previous_=g_mirror_world_pass;
+public:
+    explicit MirrorWorldScope(bool mirrored) {set_mirror_world_pass(mirrored);}
+    ~MirrorWorldScope() {set_mirror_world_pass(previous_);}
+    MirrorWorldScope(const MirrorWorldScope&)=delete;
+    MirrorWorldScope& operator=(const MirrorWorldScope&)=delete;
+};
+
+constexpr uint32_t pal_world_font=0x8012CDCCu;
+constexpr uint32_t pal_vector_scale=0x801BA9C4u;
+constexpr uint32_t pal_world_font_right_return=0x8012CFF0u;
+PPCFunc g_world_font_original=nullptr;
+PPCFunc g_vector_scale_original=nullptr;
+thread_local PPCFunc g_world_font_scale_previous=nullptr;
+
+bool floating_score_font(const PPCContext& ctx) {
+    const auto readable=[](uint32_t address,unsigned size) {
+        return address>=0x80000000u && address<=guest_ram_end()-size;
+    };
+    const auto animator=ctx.r[5];
+    if(!readable(animator,4) || !readable(ctx.r[13]-0x5404u,4))return false;
+    constexpr unsigned entry_size=0x44, entry_count=30;
+    const auto pool=mem_read32(ctx.r[13]-0x5404u);
+    if(!readable(pool,entry_size*entry_count))return false;
+    const auto offset=mem_read32(animator)-pool;
+    if(offset>=entry_size*entry_count)return false;
+    const auto field=offset%entry_size;
+    if(field!=0xC && field!=0x14)return false; // Points and multiplier text slots.
+    const auto entry=pool+offset-field;
+    if(!mem_read32(entry+0x34))return false;
+    const auto proxy=mem_read32(entry+(field==0xC?4u:8u));
+    return readable(proxy,0x28) && mem_read32(proxy+0x20)==animator &&
+           mem_read32(proxy+0x24)==10;
+}
+
+void hle_mirrored_score_scale(PPCContext& ctx) {
+    const auto output=ctx.r[4];
+    const bool horizontal=ctx.lr==pal_world_font_right_return &&
+                          output>=0x80000000u && output<=guest_ram_end()-12;
+    ssne_call_original(ctx,pal_vector_scale,g_world_font_scale_previous);
+    if(horizontal) {
+        // Reflect the whole caption around its own world anchor. The world
+        // projection reflects it back, preserving glyph order and the anchor.
+        for(unsigned offset=0;offset<12;offset+=4)
+            mem_write32(output+offset,mem_read32(output+offset)^0x80000000u);
+    }
+}
+
+void hle_mirrored_score_font(PPCContext& ctx) {
+    if(!g_mirror_world_pass || !floating_score_font(ctx)) {
+        ssne_call_original(ctx,pal_world_font,g_world_font_original);
+        return;
+    }
+    // The guest render call is synchronous. Restore the original scale
+    // dispatch when this single caption call ends, including on unwind.
+    PPCFunc& slot=*ssne_hook_slot(pal_vector_scale);
+    if(slot==hle_mirrored_score_scale) {
+        ssne_call_original(ctx,pal_world_font,g_world_font_original);
+        return;
+    }
+    struct RestoreScale {
+        PPCFunc& slot;
+        PPCFunc hook, previous;
+        ~RestoreScale() {
+            slot=hook;
+            g_world_font_scale_previous=previous;
+        }
+    } restore{slot,slot,g_world_font_scale_previous};
+    g_world_font_scale_previous=slot?slot:g_vector_scale_original;
+    slot=hle_mirrored_score_scale;
+    ssne_call_original(ctx,pal_world_font,g_world_font_original);
+}
+
+void install_mirrored_score_font() {
+    const auto* font=ssne_find_func(pal_world_font);
+    const auto* scale=ssne_find_func(pal_vector_scale);
+    if(!font || !scale || mem_read32(pal_world_font)!=0x9421FE78u ||
+       mem_read32(pal_vector_scale)!=0xE0030000u ||
+       mem_read32(pal_world_font_right_return-4)!=0x4808D9D9u)return;
+    const auto previous=*ssne_hook_slot(pal_world_font);
+    if(previous==hle_mirrored_score_font)return;
+    g_vector_scale_original=scale->func;
+    g_world_font_original=previous?previous:font->func;
+    ssne_install_hook(pal_world_font,hle_mirrored_score_font);
+}
+
+// Only first-person gameplay cameras issue the world-to-weapon transition.
+PPCFunc g_mirrored_model_stage_original=nullptr;
+void hle_mirrored_model_stage(PPCContext& ctx) {
+    // The PAL last stage uses the separately rendered first-person weapon.
+    const MirrorWorldScope mirror(g_mirror_world_pass && !(ctx.r[4]==3 && ctx.lr==0x80117D50u));
+    const bool finish_world=g_wide_angle_view.strength>0.f && ctx.r[4]==2 && ctx.lr==0x80117D34u;
+    ssne_call_original(ctx,0x8013F694u,g_mirrored_model_stage_original);
+    if(finish_world) {
+        if(g_wide_angle_view.tan_half_x>0.f)
+            gx_record_wide_angle(g_wide_angle_view.tan_half_x,g_wide_angle_view.strength);
+        g_wide_angle_view={};
+    }
+}
 std::array<std::atomic<uint64_t>,5> g_gx_context_checks{};
 bool verify_gx_decode_context(){
     static const bool enabled=[] {
@@ -1811,6 +1968,45 @@ void install_held_pistol_winding(){
     g_held_pistol_winding_enabled=true;
     log_message("[ssne] original MP left Desert Hawk winding correction installed; scoped material cull only");
 }
+bool hand_grenade_proxy(uint32_t proxy);
+bool hand_grenade_pickup_proxy(uint32_t proxy, bool imported_pickup);
+// Locally attached parts of a world effect must still meet the original
+// first-person weapon after the world image is reprojected.
+std::array<float,3> wide_angle_muzzle_displacement(const std::array<float,3>& muzzle,bool mirrored) {
+    auto view=g_wide_angle_view;
+    if(!(view.strength>0.f && view.tan_half_x>0.f && view.tan_half_y>0.f))return {};
+    if(g_netplay_active && g_authoritative_gameplay) {
+        const float target=g_fov.load();
+        const float fov_scale=target>0.f?std::tan(target*.00872664626f)/std::tan(kGameFov*.00872664626f):1.f;
+        view.tan_half_x*=g_widescreen.load()*fov_scale;
+        view.tan_half_y*=fov_scale;
+    }
+    const auto projection=WideAngleProjection::make(view.tan_half_x,view.strength);
+    constexpr auto camera=0x802921B4u;
+    std::array<float,3> right{},up{},result{};
+    float side=0.f,height=0.f,depth=0.f;
+    for(unsigned row=0;row<3;++row) {
+        const auto address=camera+16u*row;
+        const float delta=muzzle[row]-u2f(mem_read32(address+12));
+        right[row]=u2f(mem_read32(address));
+        up[row]=u2f(mem_read32(address+4));
+        side+=delta*right[row];
+        height+=delta*up[row];
+        depth+=delta*u2f(mem_read32(address+8));
+    }
+    if(!(depth>.08f && depth<6.f))return {};
+    const float x=side/(view.tan_half_x*depth),y=height/(view.tan_half_y*depth);
+    if(!(std::abs(x)<1.f && std::abs(y)<1.f))return {};
+    const auto source=projection.inverse(x,y);
+    const float dx=(source[0]*view.tan_half_x*depth-side)*(mirrored?-1.f:1.f);
+    const float dy=source[1]*view.tan_half_y*depth-height;
+    for(unsigned row=0;row<3;++row)result[row]=dx*right[row]+dy*up[row];
+    return result;
+}
+#include "mirror_gas_muzzle.inc"
+
+#include "mirror_weapon_effects.inc"
+
 void hle_authoritative_proxy_draw(PPCContext& ctx){
     ssne::perf::detail::Scope perf_detail(ssne::perf::detail::ModelDraw);
     // Original parent callbacks still need these local attachment objects,
@@ -1820,6 +2016,17 @@ void hle_authoritative_proxy_draw(PPCContext& ctx){
     if(replica_suppressed_npc_proxy(ctx.r[3])){ctx.r[3]=0;return;}
     const auto binding=held_left_pistol_binding(ctx.r[3]);
     detail::HeldPistolWinding::Scope pistol_scope(g_held_pistol_winding,&ctx,ctx.r[1],binding.value_or(detail::HeldPistolBinding{}));
+    const bool projectile_loaded = gx::hand_grenade_model_loaded();
+    const bool pickup_loaded = gx::hand_grenade_pickup_model_loaded();
+    auto appearance = gx::HandGrenadeAppearance::native;
+    if ((pickup_loaded || projectile_loaded) && hand_grenade_pickup_proxy(ctx.r[3], pickup_loaded))
+        appearance = pickup_loaded ? gx::HandGrenadeAppearance::pickup : gx::HandGrenadeAppearance::projectile;
+    else if (projectile_loaded && hand_grenade_proxy(ctx.r[3]))
+        appearance = gx::HandGrenadeAppearance::projectile;
+    gx::HandGrenadeDrawScope grenade(appearance);
+    const FirstPersonWeaponDrawScope close_weapon_effect(ctx);
+    const MirroredWeaponBeamDrawScope weapon_beam(ctx.r[3]);
+    const MirroredGasMuzzleDrawScope airborne_flame(ctx);
     ssne_call_original(ctx,0x8013D4D0u,g_authoritative_proxy_draw_original);
 }
 uint8_t hd_rocket_ammo_mode_for_view(unsigned view) {
@@ -1872,6 +2079,36 @@ void hle_authoritative_viewport(PPCContext& ctx) {
             char line[280];snprintf(line,sizeof(line),"[coop-render-view] local=%u view=%u camera=%08X camera_type=%08X camera_owner=%08X expected_camera=%08X model_mask=%08X",player_slot,slot,camera,camera>=0x80000000u && camera<guest_ram_end()-8?mem_read32(camera):0,camera>=0x80000000u && camera<guest_ram_end()-8?mem_read32(camera+4):0,actor>=0x80000000u && actor<guest_ram_end()-0x370?mem_read32(actor+0x368):0,mem_read32(view+0x1C));log_message(line);
         }
     }
+    const bool mirror=mirrored_levels_active() && mem_read32(game_address(0x802DB0E0u))==4 &&
+        !native_cutscene_presenting() && !native_movie_presenting() && !netplay_render_gui_camera();
+    const MirrorWorldScope world_pass(mirror);
+    struct ComfortViewScope {
+        WideAngleWorldView previous=std::exchange(g_wide_angle_view,WideAngleWorldView{});
+        ~ComfortViewScope(){g_wide_angle_view=previous;}
+    } comfort_scope;
+    uint32_t first_person_actor=0;
+    if(ctx.r[4]<32 && mem_read32(game_address(0x802DB0E0u))==4 &&
+       !native_cutscene_presenting() && !native_movie_presenting() &&
+       !netplay_render_gui_camera() && !netplay_render_discard()) {
+        const auto view=native_party_view_engine(ctx.r[3])+0xDCu+76u*ctx.r[4];
+        const auto camera=held_pistol_readable(view,4)?mem_read32(view):0;
+        if(held_pistol_readable(camera,0xB0) && mem_read32(camera)==0x80210880u) {
+            const auto actor=mem_read32(camera+4);
+            const auto mode=mem_read32(camera+0xAC);
+            if(held_pistol_readable(actor,0x790) && mem_read32(actor+0x48)==0x802121E8u &&
+               mem_read32(actor+0x368)==camera && (mode==0 || (mode==1 && mem_read32(actor+0x340)==2)))
+                first_person_actor=actor;
+        }
+    }
+    struct FirstPersonSceneScope {
+        bool previous;
+        ~FirstPersonSceneScope(){g_first_person_scene_view=previous;}
+    } scene_scope{std::exchange(g_first_person_scene_view,first_person_actor!=0)};
+    const auto comfort=g_wide_angle_comfort.load(std::memory_order_relaxed);
+    if(comfort && first_person_actor && gx_gpu_active() && player_zoom_fov(first_person_actor)==0.f)
+        g_wide_angle_view.strength=float(comfort)/100.f;
+    const FirstPersonWeaponProxiesScope close_weapon_effects(
+        mirror || g_wide_angle_view.strength>0.f ? first_person_actor : 0);
     ssne_call_original(ctx,0x801179BC,g_authoritative_viewport_original);
 }
 #include "native_vehicle_presentation.inc"
@@ -2276,21 +2513,24 @@ bool install_vehicle_step_fix() {
     g_orig_vehicle_update=f->func;
     ssne_install_hook(update,hle_vehicle_update);
     native_install_vehicle_camera(update);
+    return true;
+}
+
+void install_frame_time_samples() {
     // The native clock loads its sample array with lis/addi and stores the
     // current delta with stfsx. Resolve the array from this disc revision.
     const auto clock = game_address(0x8015544Cu);
     const auto high = mem_read32(clock + 0x9C), low = mem_read32(clock + 0xA4);
     const auto cursor = mem_read32(clock + 0x90);
-    g_vehicle_frame_samples = 0;
+    g_frame_time_samples = 0;
     if ((high >> 16) == 0x3D60 && (low >> 16) == 0x396B && mem_read32(clock + 0xB4) == 0x7C2B552Eu &&
         (cursor >> 16) == 0x814D && mem_read32(clock + 0xE4) == (0x910D0000u | (cursor & 0xFFFFu))) {
         const auto samples = (high << 16) + int16_t(low & 0xFFFFu);
         if (samples >= 0x80000000u && samples <= guest_ram_end() - 5 * sizeof(float)) {
-            g_vehicle_frame_samples = samples;
-            g_vehicle_frame_cursor_offset = int16_t(cursor & 0xFFFFu);
+            g_frame_time_samples = samples;
+            g_frame_time_cursor_offset = int16_t(cursor & 0xFFFFu);
         }
     }
-    return true;
 }
 
 // ---- landing above 60 fps. An object's physics update (800914D0, enemies and other objects, not the player) sets
@@ -2305,16 +2545,92 @@ bool install_vehicle_step_fix() {
 const uint32_t kObjectPhysicsSig[6] = {0x9421FFA0u, 0x7C0802A6u, 0xDBE10058u, 0xBF610044u, 0x90010064u, 0x7C7F1B78u};
 constexpr uint32_t kObjectPhysics = 0x800914D0;
 PPCFunc g_orig_object_physics = nullptr;
+bool g_keep_ground_contact = false;
 std::unordered_map<uint32_t, float> g_since_landed;  // per object: time since it last touched the ground
+
+// The toothfish's swim directive sets velocity once per AI decision. Its
+// physics consumes that velocity for one rendered frame and clears it. Recover
+// the displacement that a 60 FPS frame would cover per decision, independent of
+// the shortened rendering frame. Leave collision and the AI clock native.
+constexpr uint32_t kToothfishVtable = 0x801EB408u;
+constexpr uint32_t kToothfishSwim = 0x8002C584u;
+constexpr float kToothfishReferenceFrame = 1.f / 60.f;
+constexpr uint32_t kToothfishVelocity = 0x5Cu;
+constexpr uint32_t kAiFrameDelta = 0x7A08u;
+constexpr uint32_t kCurrentAiTimer = 0x5650u;
+constexpr uint32_t kToothfishSwimSig[6] = {
+    0x9421FF40u, 0x7C0802A6u, 0xDB8100A0u, 0xDBA100A8u, 0xDBC100B0u, 0xDBE100B8u
+};
+PPCFunc g_original_toothfish_swim = nullptr;
+struct ToothfishStep {
+    float seconds;
+    std::array<uint32_t, 3> velocity;
+};
+std::unordered_map<uint32_t, ToothfishStep> g_toothfish_steps;
+
+bool is_toothfish(uint32_t actor) {
+    return actor >= 0x80000000u && actor <= guest_ram_end() - 0x250u &&
+           mem_read32(actor + 0x48u) == kToothfishVtable;
+}
+
+std::array<uint32_t, 3> toothfish_velocity(uint32_t actor) {
+    return {mem_read32(actor + kToothfishVelocity), mem_read32(actor + kToothfishVelocity + 4),
+            mem_read32(actor + kToothfishVelocity + 8)};
+}
+
+void hle_toothfish_swim(PPCContext& ctx) {
+    const auto actor = mem_read32(ctx.r[3] + 0x14u);
+    const auto state = mem_read16(ctx.r[3] + 0x18u);  // circling or attacking
+    const auto timer = mem_read32(ctx.r[13] - kCurrentAiTimer);
+    const auto elapsed = u2f(mem_read32(ctx.r[13] - kAiFrameDelta));
+    ssne_call_original(ctx, kToothfishSwim, g_original_toothfish_swim);
+    if (replica_simulation() || !is_toothfish(actor) || (state != 5 && state != 6) ||
+        timer < 0x80000000u || timer > guest_ram_end() - 0x18u ||
+        mem_read32(timer) != actor) return;
+    const auto interval = u2f(mem_read32(timer + 0xCu));
+    if (!(interval > 0.f && interval < .1f && elapsed > 0.f && elapsed < .1f)) return;
+    const auto frames_per_decision = std::ceil(interval / kToothfishReferenceFrame - 1e-5f);
+    if (g_toothfish_steps.size() >= 256) g_toothfish_steps.clear();
+    g_toothfish_steps.insert_or_assign(actor, ToothfishStep{
+        elapsed / std::max(1.f, frames_per_decision), toothfish_velocity(actor)
+    });
+}
+
+void apply_toothfish_step(uint32_t actor, float frame_seconds) {
+    const auto pos = g_toothfish_steps.find(actor);
+    if (pos == g_toothfish_steps.end()) return;
+    const auto step = pos->second;
+    g_toothfish_steps.erase(pos);
+    if (!(frame_seconds > 0.f && frame_seconds < .95f * kToothfishReferenceFrame &&
+          frame_seconds < step.seconds) || !is_toothfish(actor) ||
+        mem_read32(actor + 0x1ECu) != 0 || !(u2f(mem_read32(actor + 0xCCu)) > 0.f) ||
+        toothfish_velocity(actor) != step.velocity) return;
+    const auto scale = step.seconds / frame_seconds;
+    for (unsigned axis = 0; axis < step.velocity.size(); ++axis) {
+        const auto speed = u2f(step.velocity[axis]);
+        mem_write32(actor + kToothfishVelocity + axis * 4, f2u(speed * scale));
+    }
+}
+
+void install_toothfish_swim_fix() {
+    const auto* swim = ssne_find_func(kToothfishSwim);
+    if (!swim || !g_orig_object_physics || !code_matches(kToothfishSwim, kToothfishSwimSig) ||
+        mem_read32(kToothfishVtable + 0x3Cu) != 0x8001D2C0u ||
+        mem_read32(0x801EE3ECu) != kToothfishSwim) return;
+    g_original_toothfish_swim = swim->func;
+    ssne_install_hook(kToothfishSwim, hle_toothfish_swim);
+}
 
 void hle_object_physics(PPCContext& ctx) {
     uint32_t obj = ctx.r[3];
     float dt = u2f(mem_read32(ctx.r[13] + 0xFFFF85F8u));
-    uint32_t before = mem_read32(obj + 0x1AC);
+    if (!g_toothfish_steps.empty()) apply_toothfish_step(obj, dt);
+    const uint32_t before = g_keep_ground_contact ? mem_read32(obj + 0x1AC) : 0;
     PPCFunc* slot = ssne_hook_slot(kObjectPhysics);
     *slot = nullptr;
     g_orig_object_physics(ctx);
     *slot = &hle_object_physics;
+    if (!g_keep_ground_contact) return;
     if (!(dt > 0 && dt < 0.95f / 60)) {  // 60 fps or slower: as the game does
         if (!g_since_landed.empty()) g_since_landed.clear();
         return;
@@ -2331,14 +2647,16 @@ void hle_object_physics(PPCContext& ctx) {
     else if (it->second > 1.0f) g_since_landed.erase(it);
 }
 
-void install_landing_fix() {
+void install_object_physics_fixes(bool keep_ground_contact) {
     const SSNEFuncEntry* f = ssne_find_func(kObjectPhysics);
     if (!f || !code_matches(kObjectPhysics, kObjectPhysicsSig)) {
         fprintf(stdout, "[ssne] landing fix: object physics not found (different game build?)\n");
         return;
     }
+    g_keep_ground_contact = keep_ground_contact;
     g_orig_object_physics = f->func;
     ssne_install_hook(kObjectPhysics, hle_object_physics);
+    install_toothfish_swim_fix();
 }
 
 // ---- 2-player split screen. Each match, 80166D90 picks a screen layout for every player from the number of players,
@@ -2862,11 +3180,221 @@ void install_loading_aspect() {
 const uint32_t kFlipSig[6] = {0x9421FFE8u, 0x7C0802A6u, 0xBFA1000Cu, 0x9001001Cu, 0x7C7F1B78u, 0x7C9D2378u};
 PPCFunc g_orig_flip = nullptr;
 uint64_t g_game_frame_number=0;
+
+constexpr int kHandGrenadeSupply = 5;
+constexpr float kHandGrenadeForwardSpeed = 44.f;
+constexpr float kHandGrenadeLift = 3.5f;
+constexpr uint32_t kHandGrenadeClass = 3;
+constexpr uint32_t kHandGrenadeVtable = 0x801FEB30u;
+constexpr uint32_t kProjectileFactory = 0x8009DD48u;
+constexpr uint32_t kProjectileSetOwner = 0x8009EB94u;
+constexpr uint32_t kWorldRegisterProjectile = 0x801505F8u;
+constexpr uint32_t kPlayWorldCue = 0x8010E7B0u;
+// Bit zero is the setting. The remaining bits identify the interval during
+// which an input was accepted, so toggling off/on cannot replay an old press.
+std::atomic<uint32_t> g_hand_grenade_solo_policy{1};
+std::atomic<uint32_t> g_hand_grenade_coop_policy{1};
+std::atomic<uint64_t> g_hand_grenade_request{0};
+std::atomic<int> g_hand_grenade_hud{-1};
+std::atomic<uint32_t> g_hand_grenade_sound_sequence{0};
+std::atomic<bool> g_hand_grenade_sound_override{false};
+std::set<uint32_t> g_hand_grenade_projectiles;
+
+bool hand_grenade_proxy(uint32_t proxy) {
+    if (!proxy) return false;
+    for (const auto actor : g_hand_grenade_projectiles) {
+        if (held_pistol_readable(actor, 0x134) && mem_read32(actor + 0x48) == 0x801FEB30u &&
+            mem_read32(actor + 0xcc) == proxy) return true;
+    }
+    return false;
+}
+struct HandGrenadeInventory {
+    uint64_t owner = 0;
+    uint64_t next_throw = 0;
+    int remaining = kHandGrenadeSupply;
+    uint32_t request_policy = 0;
+};
+HandGrenadeInventory g_hand_grenade_solo;
+std::array<HandGrenadeInventory,8> g_hand_grenade_coop;
+bool g_hand_grenade_supported = false;
+
+uint32_t hand_grenade_policy(bool network) {
+    return (network ? g_hand_grenade_coop_policy : g_hand_grenade_solo_policy).load(std::memory_order_relaxed);
+}
+
+uint64_t hand_grenade_request_token(bool network, uint32_t policy) {
+    return (uint64_t(policy) << 1) | unsigned(network);
+}
+
+void set_hand_grenade_policy(bool network, bool enabled) {
+    auto& value = network ? g_hand_grenade_coop_policy : g_hand_grenade_solo_policy;
+    auto before = value.load(std::memory_order_relaxed);
+    for (;;) {
+        if (bool(before & 1u) == enabled) return;
+        const auto after = ((before & ~1u) + 2u) | unsigned(enabled);
+        if (value.compare_exchange_weak(before, after, std::memory_order_relaxed)) break;
+    }
+    if (!enabled && g_netplay_active.load() == network) {
+        g_hand_grenade_request.store(0, std::memory_order_relaxed);
+        g_hand_grenade_hud.store(-1, std::memory_order_relaxed);
+    }
+}
+
+bool hand_grenade_readable(uint32_t address, unsigned bytes) {
+    return address >= 0x80000000u && address <= guest_ram_end() - bytes;
+}
+
+bool launch_hand_grenade(PPCContext& context, uint32_t player, int updated_reserve, bool local) {
+    const uint32_t manager = mem_read32(0x802ABAACu);
+    if (!hand_grenade_readable(manager, 4) || context.r[1] < 0x80004000u ||
+        !hand_grenade_readable(context.r[1] - 0x4000u, 0x4000u)) return false;
+    const uint32_t player_table = mem_read32(player + 0x48u);
+    if (!hand_grenade_readable(player_table, 0x2C0u)) return false;
+    const auto position_query = mem_read32(player_table + 0x2ACu);
+    const auto direction_query = mem_read32(player_table + 0x2BCu);
+    if (!ssne_find_func(position_query) || !ssne_find_func(direction_query)) return false;
+
+    // These are the same aim queries and actor lifecycle used by the stock
+    // launcher. The throw never changes the PlayerWeapon instance.
+    struct Scratch {
+        uint32_t address;
+        std::array<uint8_t, 0x4000> bytes;
+        explicit Scratch(uint32_t stack) : address(stack - 0x4000u) {
+            std::memcpy(bytes.data(), host_ptr(address), bytes.size());
+        }
+        ~Scratch() { std::memcpy(host_ptr(address), bytes.data(), bytes.size()); }
+    } scratch(context.r[1]);
+    auto call = context;
+    call.r[1] -= 0x200u;
+    call.msr &= ~0x8000u;
+    mem_write32(call.r[1], context.r[1]);
+    auto aim = [&](uint32_t method, uint32_t virtual_offset) {
+        const uint32_t out = call.r[1] + 0x100u;
+        call.r[3] = player + int16_t(mem_read16(player_table + virtual_offset));
+        call.r[4] = out;
+        ssne_call(call, method);
+        return std::array{u2f(mem_read32(out)), u2f(mem_read32(out + 4)), u2f(mem_read32(out + 8))};
+    };
+    const auto origin = aim(position_query, 0x2A8u);
+    const auto direction = aim(direction_query, 0x2B8u);
+    const float length = std::hypot(direction[0], direction[1], direction[2]);
+    if (!std::all_of(origin.begin(), origin.end(), [](float v) { return std::isfinite(v); }) ||
+        !std::isfinite(length) || length < .1f) return false;
+
+    call.r[3] = kHandGrenadeClass;
+    ssne_call(call, kProjectileFactory);
+    const auto projectile = call.r[3];
+    if (!hand_grenade_readable(projectile, 0x134u) ||
+        mem_read32(projectile + 0x48u) != kHandGrenadeVtable) return false;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        const float forward = direction[axis] / length;
+        mem_write32(projectile + 0x20u + axis * 4u, f2u(origin[axis]));
+        mem_write32(projectile + 0x104u + axis * 4u, f2u(kHandGrenadeForwardSpeed * forward + (axis == 1 ? kHandGrenadeLift : 0.f)));
+    }
+    call.r[3] = projectile;
+    call.r[4] = player;
+    ssne_call(call, kProjectileSetOwner);
+    g_hand_grenade_projectiles.insert(projectile);
+    call.r[3] = manager;
+    call.r[4] = projectile;
+    ssne_call(call, kWorldRegisterProjectile);
+    if (local) g_hand_grenade_sound_sequence.fetch_add(1, std::memory_order_relaxed);
+    if (!local || !g_hand_grenade_sound_override.load(std::memory_order_relaxed)) {
+        call.r[3] = 0x195u;
+        call.r[4] = 0;
+        ssne_call(call, kPlayWorldCue);
+    }
+    if (getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_TEST_HAND_GRENADE")) {
+        log_message("[hand-grenade-test] launched object=" + std::to_string(projectile) +
+            " reserve=" + std::to_string(updated_reserve) +
+            " slot=" + std::to_string(mem_read32(player + 0x17Cu)) +
+            " origin_y=" + std::to_string(origin[1]) + " forward_y=" + std::to_string(direction[1]));
+    }
+    return true;
+}
+
+void hand_grenade_frame(PPCContext& context) {
+    const auto request = g_hand_grenade_request.exchange(0, std::memory_order_relaxed);
+    if (!g_hand_grenade_supported) return;
+    const auto scene = mem_read32(game_address(0x802DB0E0u));
+    const bool network = g_netplay_active.load();
+    const auto policy = hand_grenade_policy(network);
+    const bool local_press = request == hand_grenade_request_token(network, policy);
+    const auto mode = mem_read32(context.r[13] - 0x69D4u);
+    const bool playable_mode = network ? mode >= 1 && mode <= 4 : mode <= 1;
+    if (!(policy & 1u) || scene != 4 || !playable_mode ||
+        (network && (!g_authoritative_gameplay || replica_simulation()))) {
+        for (auto& stock : g_hand_grenade_coop) stock.request_policy = 0;
+        g_hand_grenade_hud.store(-1, std::memory_order_relaxed);
+        return;
+    }
+    const auto now = now_ms();
+    auto apply = [&](HandGrenadeInventory& stock, uint32_t player, bool pressed, bool is_local) {
+        if (!native_jump_actor(player) || !native_jump_eligible(player)) return -1;
+        if (pressed && hand_grenade_policy(network) == policy && stock.remaining && now >= stock.next_throw &&
+            launch_hand_grenade(context, player, stock.remaining - 1, is_local)) {
+            --stock.remaining;
+            stock.next_throw = now + 650;
+        }
+        return stock.remaining;
+    };
+    const int local = network ? netplay_local_player() : g_kbm_port.load();
+    const bool local_ready = player_control_active() && !player_in_vehicle();
+    int hud = -1;
+    if (network) {
+        const auto capacity = std::min<unsigned>(native_party_capacity(), g_hand_grenade_coop.size());
+        for (unsigned slot = 0; slot < capacity; ++slot) {
+            auto& stock = g_hand_grenade_coop[slot];
+            const bool pressed = std::exchange(stock.request_policy, 0) == policy;
+            if (!stock.owner) continue;
+            if (int(slot) == local && !local_ready) continue;
+            const auto player = mem_read32(native_party_registry() + slot * 4u);
+            if (int(slot) == local) hud = apply(stock, player, local_press || pressed, true);
+            else if (pressed) apply(stock, player, true, false);
+        }
+    } else if (local_ready && local >= 0 && local < 4) {
+        hud = apply(g_hand_grenade_solo, g_port_player[local], local_press, true);
+    }
+    g_hand_grenade_hud.store(hud, std::memory_order_relaxed);
+}
+
+#include "hand_grenade_pickup.inc"
+
+void install_hand_grenades() {
+    if (mem_read32(0x80000000u) != 0x47334250u || !native_entity_hooks_available() ||
+        mem_read32(kHandGrenadeVtable + 0x4Cu) != 0x8006D60Cu) return;
+    for (auto method : {kProjectileFactory, kProjectileSetOwner, kWorldRegisterProjectile, kPlayWorldCue})
+        if (!ssne_find_func(method)) return;
+    g_hand_grenade_supported = true;
+    install_hand_grenade_pickups();
+    observe_native_entities([](const NativeEntityNotice& notice) {
+        if (notice.event == NativeEntityNotice::Event::Removing) {
+            if (g_hand_grenade_projectiles.erase(notice.object) && getenv("SSNE_TEST_HIDDEN") &&
+                getenv("SSNE_TEST_HAND_GRENADE"))
+                log_message("[hand-grenade-test] retired object=" + std::to_string(notice.object));
+        } else if (notice.event == NativeEntityNotice::Event::LevelExit) {
+            g_hand_grenade_projectiles.clear();
+            g_hand_grenade_request.store(0, std::memory_order_relaxed);
+            g_hand_grenade_hud.store(-1, std::memory_order_relaxed);
+            // The original level destructor runs once per unload, including
+            // retries. Grant the starter stock for the next playable instance.
+            auto refill = [](HandGrenadeInventory& stock) {
+                stock.remaining = std::max(stock.remaining, kHandGrenadeSupply);
+                stock.next_throw = 0;
+                stock.request_policy = 0;
+            };
+            refill(g_hand_grenade_solo);
+            for (auto& stock : g_hand_grenade_coop) refill(stock);
+        }
+    });
+}
+
 void hle_flip(PPCContext& ctx) {
     const auto frame=g_game_frame_observer?++g_game_frame_number:g_game_frame_number;
     const auto engine=ctx.r[3],sda=ctx.r[13];
     const bool deferred=g_host_frame_dispatch.schedule(frame,host_frame_pipeline_ready(engine,sda));
     if(!deferred && g_host_render_tail_pending){gx_sync();g_host_render_tail_pending=false;}
+    hand_grenade_frame(ctx);
     end_player_frame();
     cheats_frame(true);
     perf::detail::Frame perf_frame(perf::detail::GuestFlip);
@@ -3007,11 +3535,22 @@ bool live_netplay_render_discard() {
     return (owner >= 0 && owner != g_netplay_local_player) || (g_netplay_list_owner >= 0 && g_netplay_list_owner != g_netplay_local_player);
 }
 }
+void set_mirrored_levels_enabled(bool enabled) {
+    g_mirrored_levels_enabled.store(enabled,std::memory_order_relaxed);
+}
+bool mirrored_levels_active() {
+    return g_mirrored_hooks_ready.load(std::memory_order_relaxed) &&
+           g_mirrored_levels_enabled.load(std::memory_order_relaxed);
+}
+bool gx_mirror_world() {
+    const auto* context=gx_decode_context_override();
+    return context && context->mirror_world;
+}
 bool netplay_render_world_camera(){return g_netplay_render_engine && int32_t(mem_read32(g_netplay_render_sda-0x6D94))==g_netplay_local_player.load();}
 void gx_mark_native_view_context(uint32_t return_address){mark_native_decode_context(return_address==0x801176D8u?9:10);}
 GxDecodeContext capture_gx_decode_context(){
     return {live_netplay_render_discard(),live_netplay_render_local(),live_netplay_render_ui(),live_netplay_render_gui_camera(),
-            mem_read32(game_address(0x802DB0E0u))==3,g_view_rocket_ammo_mode.load(std::memory_order_relaxed)};
+            mem_read32(game_address(0x802DB0E0u))==3,g_view_rocket_ammo_mode.load(std::memory_order_relaxed),g_mirror_world_pass};
 }
 uint8_t gx_rocket_ammo_mode(){
     if(const auto* context=gx_decode_context_override())return context->rocket_ammo_mode;
@@ -3106,6 +3645,48 @@ void prepare_network_pause_panel(PPCContext& c){
 bool local_pause_menu_open() {return g_network_pause_gui.load() || g_replica_pause_menu_open.load() || native_spectator_menu_open() || native_replica_results_presenting();}
 
 bool player_control_active() { return (mouse_aim_active() || player_in_vehicle()) && (!g_netplay_active || (!local_pause_menu_open() && !local_information_open())); }
+void request_hand_grenade() {
+    const bool network = g_netplay_active.load();
+    const auto policy = hand_grenade_policy(network);
+    if (policy & 1u)
+        g_hand_grenade_request.store(hand_grenade_request_token(network, policy), std::memory_order_relaxed);
+}
+int hand_grenade_ammo() {
+    return hand_grenade_policy(g_netplay_active.load()) & 1u ?
+        g_hand_grenade_hud.load(std::memory_order_relaxed) : -1;
+}
+void set_singleplayer_hand_grenades_enabled(bool enabled) { set_hand_grenade_policy(false, enabled); }
+void set_coop_hand_grenades_enabled(bool enabled) { set_hand_grenade_policy(true, enabled); }
+bool coop_hand_grenades_enabled() { return hand_grenade_policy(true) & 1u; }
+bool is_hand_grenade(uint32_t projectile) { return g_hand_grenade_projectiles.contains(projectile); }
+uint32_t hand_grenade_sound_sequence() { return g_hand_grenade_sound_sequence.load(std::memory_order_relaxed); }
+void set_hand_grenade_sound_override(bool active) {
+    g_hand_grenade_sound_override.store(active, std::memory_order_relaxed);
+}
+void set_replica_hand_grenades(std::span<const uint32_t> projectiles) {
+    if (!replica_simulation()) return;
+    g_hand_grenade_projectiles.clear();
+    for (const auto projectile : projectiles)
+        if (hand_grenade_readable(projectile, 0x134u) && mem_read32(projectile + 0x48u) == kHandGrenadeVtable)
+            g_hand_grenade_projectiles.insert(projectile);
+}
+bool hand_grenades_supported() { return g_hand_grenade_supported; }
+void set_hand_grenade_owner(unsigned slot, uint64_t generation) {
+    if (slot < g_hand_grenade_coop.size() && g_hand_grenade_coop[slot].owner != generation)
+        g_hand_grenade_coop[slot] = {generation};
+}
+void request_coop_hand_grenade(unsigned slot, uint64_t generation) {
+    const auto policy = hand_grenade_policy(true);
+    if ((policy & 1u) && slot < g_hand_grenade_coop.size() && generation &&
+        g_hand_grenade_coop[slot].owner == generation)
+        g_hand_grenade_coop[slot].request_policy = policy;
+}
+int coop_hand_grenade_ammo(unsigned slot) {
+    if (coop_hand_grenades_enabled() && g_hand_grenade_supported &&
+        slot < g_hand_grenade_coop.size() && g_hand_grenade_coop[slot].owner)
+        return g_hand_grenade_coop[slot].remaining;
+    return -1;
+}
 bool player_in_vehicle() {
     const bool network=g_netplay_active.load();
     const bool driving=g_vehicle_input.local(network,g_netplay_local_player.load(),g_kbm_port.load(),now_ms());
@@ -3114,6 +3695,24 @@ bool player_in_vehicle() {
         g_vehicle_presentation_blocked.load() || native_results_presenting());
 }
 void set_kbm_port(int port) { g_kbm_port=std::clamp(port,0,3); }
+NativeWeaponWheelView native_weapon_wheel_view() {
+    std::lock_guard lock(g_wheel_view_mutex);
+    return g_wheel_view;
+}
+
+void set_native_weapon_wheel_pointer(bool owning,int hovered_weapon) {
+    g_mouse_wheel_selection.store(owning ? std::max(-1,hovered_weapon) : kWheelNoOwner,
+        std::memory_order_relaxed);
+}
+
+void queue_native_weapon_wheel_target(uint32_t actor,int weapon) {
+    const auto hud = wheel_player_hud(actor);
+    if (!hud || !mem_read32(hud+kWheelShown)) return;
+    const auto slot = mem_read32(actor+0x17Cu);
+    if (slot < g_wheel_remote_selection.size())
+        g_wheel_remote_selection[slot] = {hud,actor,weapon,now_ms()+500};
+}
+
 void weapon_select_group(int group) { g_weapon_req_ms=now_ms();g_weapon_req=group; }
 void coop_weapon_group(unsigned slot,int group){if(slot<8 && group>=0 && group<9)g_coop_weapon_groups[slot]=group;}
 
@@ -3397,8 +3996,30 @@ void install_sdk_hooks() {
             if(tick && mem_read32(tick->address)==0x9421FFD8u){g_original_tick=tick->func;ssne_install_hook(tick->address,hle_game_tick);}
         }
         install_werebull_progress_fix();
+        install_native_weapon_wheel_input();
+        install_frame_time_samples();
+        if (mem_read32(0x80000000u)==0x47334250u) {
+            install_native_sprint();
+            if(!g_netplay_active){
+                install_native_gas_cadence();
+                install_native_bullet_trails();
+                install_native_weapon_casings();
+            }
+        }
+        if (mem_read32(0x80000000u) == 0x47334250u && !g_netplay_active) {
+            const auto* draw = ssne_find_func(0x8013D4D0u);
+            if (draw && mem_read32(draw->address) == 0x9421FF80u) {
+                const auto previous = *ssne_hook_slot(draw->address);
+                if (previous != hle_authoritative_proxy_draw) {
+                    g_authoritative_proxy_draw_original = previous ? previous : draw->func;
+                    ssne_install_hook(draw->address, hle_authoritative_proxy_draw);
+                }
+            }
+        }
+        if (!g_netplay_active || g_authoritative_gameplay)
+            install_object_physics_fixes(!g_netplay_active);
         if(!g_netplay_active){
-            install_step_counter_fix();install_vehicle_step_fix();install_landing_fix();
+            install_step_counter_fix();install_vehicle_step_fix();
             const auto render_address = game_address(0x80117434u);
             if (const auto* render = ssne_find_func(render_address); render && mem_read32(render_address) == 0x9421FF48u) {
                 g_netplay_render_original = render->func;
@@ -3409,6 +4030,29 @@ void install_sdk_hooks() {
         install_cheats();
         install_savestates();
         install_mod_hooks();
+        install_hand_grenades();
+        if(mem_read32(0x80000000u)==0x47334250u && gx_scoped_context_enabled()) {
+            static const auto weapon_launch_observer=observe_native_entities(observe_weapon_launch);
+            (void)weapon_launch_observer;
+        }
+        if (mem_read32(0x80000000u)==0x47334250u && gx_scoped_context_enabled()) {
+            const auto* stage=ssne_find_func(0x8013F694u);
+            const auto* viewport=ssne_find_func(0x801179BCu);
+            if(stage && viewport && mem_read32(stage->address)==0x9421FFF0u &&
+               mem_read32(stage->address+0x0C)==0x90010014u &&
+               mem_read32(viewport->address)==0x9421FF80u && mem_read32(0x80117D30u)==0x48027965u &&
+               mem_read32(0x80117D4Cu)==0x48027949u) {
+                if (*ssne_hook_slot(stage->address)!=hle_mirrored_model_stage) {
+                    g_mirrored_model_stage_original=stage->func;
+                    ssne_install_hook(stage->address,hle_mirrored_model_stage);
+                }
+                g_authoritative_viewport_original=viewport->func;
+                ssne_install_hook(viewport->address,hle_authoritative_viewport);
+                install_mirrored_score_font();
+                install_weapon_muzzle_smoke();
+                g_mirrored_hooks_ready.store(true,std::memory_order_relaxed);
+            }
+        }
         if(disc_hd_models_mounted() && !(g_netplay_active && g_authoritative_gameplay)){
             const auto* viewport=ssne_find_func(0x801179BCu);
             if(viewport && mem_read32(viewport->address)==0x9421FF80u){
@@ -3452,6 +4096,7 @@ std::array<float, 2> cheat_movement_factors() {
 bool cheats_active() { return g_cheats_on.load(); }
 bool cheat_flying() { return g_flying.load(); }
 
+void set_wide_angle_comfort(unsigned strength) { g_wide_angle_comfort.store(std::min(100u,strength),std::memory_order_relaxed); }
 void set_fov(float degrees) { g_fov = degrees <= 0 ? 0.0f : std::clamp(degrees, 30.0f, 120.0f); }
 float fov() { return g_fov.load(); }
 

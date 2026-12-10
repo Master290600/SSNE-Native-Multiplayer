@@ -1,6 +1,8 @@
 #include "tactical_ping.h"
 #include "tactical_ping_math.h"
 #include "ssne/native_party.h"
+#include "ssne/gx_gpu.h"
+#include "ssne/runtime.h"
 #include <imgui.h>
 #include <algorithm>
 #include <cmath>
@@ -82,6 +84,8 @@ void draw_tactical_pings(std::span<const coop::TacticalPing> pings,const coop::W
     const auto measure=[](std::string_view text){return text.empty()?0.f:ImGui::CalcTextSize(text.data(),text.data()+text.size()).x;};
     const auto max_text_width=std::max(0.f,std::min(220.f,image.width*.44f));
     const auto line_height=ImGui::GetTextLineHeight();
+    const bool mirror=ssne::mirrored_levels_active();
+    const auto wide_angle=ssne::gpu_renderer_wide_angle();
     for(const auto& ping:pings){
         if(count>=coop::max_players)break;
         if(!ping.remaining_ms || ping.epoch!=world->epoch || ping.sender.slot>=coop::max_players)continue;
@@ -94,7 +98,8 @@ void draw_tactical_pings(std::span<const coop::TacticalPing> pings,const coop::W
             if(ping.kind==coop::PingKind::Pickup && camera.local_player>=0 && !pickup_available(found->second,unsigned(camera.local_player)))continue;
             point=target_center(*current,ping.kind);
         }
-        const auto projected=ping_detail::project(camera,point);if(!projected)continue;
+        auto projected=ping_detail::project(camera,point,.045f,wide_angle);if(!projected)continue;
+        if(mirror){projected->u=1.f-projected->u;projected->direction_x=-projected->direction_x;}
         const float alpha=std::clamp(float(ping.remaining_ms)/1500.f,0.f,1.f);
         auto& marker=markers[count++];marker.projected=*projected;marker.alpha=alpha;marker.ink=color(ping.kind,alpha);
         marker.center=ImVec2(image.x+projected->u*image.width,image.y+projected->v*image.height);

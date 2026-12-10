@@ -26,10 +26,32 @@ uint64_t g_pointer_seen_surface=0,g_pointer_seen_geometry=0,g_pointer_seen_view=
 bool g_pointer_fixture_focused=true;
 std::atomic<bool> g_local_roster_pointer_available{false};
 std::atomic<bool> g_native_guest_presentation{false};
+// Low bits: open wheels; bits8..11: validated physical controller slots.
+std::atomic<uint16_t> g_native_weapon_wheel_ports{0};
 // Guest-frame publisher: both public queries inspect live guest scene/camera
 // state, so SDL/UI code consumes only this immutable atomic snapshot.
 void publish_native_mouse_presentation(){
     g_native_guest_presentation.store(ssne::native_cutscene_presenting() || ssne::native_movie_presenting(),std::memory_order_release);
+    uint16_t wheels=0;
+    if(ssne::mirrored_levels_active() && mem_read32(0x80000000u)==0x47334250u &&
+       mem_read32(ssne::game_address(0x802DB0E0u))==4){
+        const auto end=ssne::guest_ram_end();
+        const auto readable=[&](uint32_t address,unsigned size){return address>=0x80000000u && size<=end-0x80000000u && address<=end-size;};
+        const auto registry=ssne::native_party_registry(),count=ssne::native_party_capacity();
+        if(count>0 && count<=8 && readable(registry,count*4))for(unsigned slot=0;slot<count;++slot){
+            const auto actor=mem_read32(registry+slot*4);
+            if(!readable(actor,0x790) || mem_read32(actor+0x48)!=ssne::game_address(0x80212268u) ||
+               !ssne::native_party_actor_occupied(actor))continue;
+            const auto controller=mem_read32(actor+0x178),hud=mem_read32(actor+0x374);
+            if(controller>=4 || !readable(hud,0x3F0))continue;
+            const auto open=mem_read32(hud+0x3E0);if(open>1)continue;
+            wheels|=uint16_t(1u<<(controller+8));
+            if(open)wheels|=uint16_t(1u<<controller);
+        }
+    }
+    // Guest-thread reads above become one coherent UI-thread snapshot. The
+    // input converter never follows Player/HUD pointers on the SDL thread.
+    g_native_weapon_wheel_ports.store(wheels,std::memory_order_release);
 }
 
 
@@ -51,7 +73,7 @@ void sync_native_mouse_mode(){
     const bool active=snapshot.active && available;
     // Credits and movies have no native GUI root. Keep their ordinary pad
     // Continue/Back path, without treating a disabled menu as a blank screen.
-    const bool presentation=available && !snapshot.active && !snapshot.has_surface && ((!ssne::player_control_active() && !g_coop_spectating.load(std::memory_order_acquire)) || g_native_guest_presentation.load(std::memory_order_acquire)) && !ssne::native_results_presenting();
+    const bool presentation=available && !snapshot.active && !snapshot.has_surface && !g_weapon_wheel_mouse.owns() && ((!ssne::player_control_active() && !g_coop_spectating.load(std::memory_order_acquire)) || g_native_guest_presentation.load(std::memory_order_acquire)) && !ssne::native_results_presenting();
     const bool mode=active || presentation,previous=g_native_pointer_active || g_presentation_pointer_active;
     if(snapshot.surface_generation!=g_pointer_seen_surface || snapshot.geometry_generation!=g_pointer_seen_geometry || g_pointer_view_generation!=g_pointer_seen_view || active!=g_native_pointer_active || presentation!=g_presentation_pointer_active){
         cancel_native_mouse();g_pointer_seen_surface=snapshot.surface_generation;g_pointer_seen_geometry=snapshot.geometry_generation;g_pointer_seen_view=g_pointer_view_generation;
@@ -90,11 +112,17 @@ bool route_native_mouse_pointer(port::NativeMenuPointerEvent::Kind kind,float x,
     return true;
 }
 
+constexpr Uint32 kWeaponWheelFixtureMouse = 0x53534E45u;
+
 // The caller may still feed keyboard/controller input in this same frame.
 bool handle_native_mouse_event(const SDL_Event& event){
     using Kind=port::NativeMenuPointerEvent::Kind;
     const bool pointer=event.type==SDL_MOUSEMOTION || event.type==SDL_MOUSEBUTTONDOWN || event.type==SDL_MOUSEBUTTONUP || event.type==SDL_MOUSEWHEEL;
-    if(pointer && getenv("SSNE_TEST_HIDDEN"))return true; // Hidden fixtures use only the shared file adapter.
+    if (pointer && getenv("SSNE_TEST_HIDDEN")) {
+        // Forward only the wheel fixture motion to the gameplay input loop.
+        return event.type != SDL_MOUSEMOTION || event.motion.which != kWeaponWheelFixtureMouse ||
+            !getenv("SSNE_TEST_WEAPON_WHEEL");
+    }
     if(!pointer || (!g_native_pointer_active && !g_presentation_pointer_active))return false;
     if(port::menu_open()){cancel_native_mouse();return false;}
     if(ImGui::GetIO().WantCaptureMouse){cancel_native_mouse();return false;}
@@ -214,6 +242,19 @@ void native_mouse_test_command(){
             std::memcpy(text.text.text,value.data()+at,count);SDL_PushEvent(&text);at+=count;
         }
         g_pointer_accepted_sequence=sequence;return;
+    }
+    else if(action=="relative" && getenv("SSNE_TEST_WEAPON_WHEEL")) {
+        int relative_x=0, relative_y=0;
+        if (!(file >> relative_x >> relative_y) || relative_x < -8192 || relative_x > 8192 ||
+            relative_y < -8192 || relative_y > 8192) return;
+        SDL_Event motion{};
+        motion.type = SDL_MOUSEMOTION;
+        motion.motion.which = kWeaponWheelFixtureMouse;
+        motion.motion.windowID = g_chat_window ? SDL_GetWindowID(g_chat_window) : 0;
+        motion.motion.xrel = relative_x;
+        motion.motion.yrel = relative_y;
+        if (SDL_PushEvent(&motion)==1) g_pointer_accepted_sequence=sequence;
+        return;
     }
     else if(action=="screenshot" && getenv("SSNE_TEST_CROSSHAIR")){
         g_test_ui_shot=true;g_pointer_accepted_sequence=sequence;return;

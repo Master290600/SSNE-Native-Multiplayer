@@ -87,6 +87,10 @@ bool assign(Settings& s, const Bind& b) {
         }
         if(!assign_multiplayer_bind(s,g_cap.action,g_cap.slot,b))return false;
     }else if (!g_cap.pad) {
+        if (g_cap.action == ACT_HAND_GRENADE && b.type == Bind::KEY && !valid_multiplayer_bind(b)) {
+            g_capture_warning = "This key is reserved for menus or system shortcuts.";
+            return false;
+        }
         if(multiplayer_bind_in_use(s,b)){g_capture_warning="This input is already assigned to another multiplayer shortcut. Clear it there first.";return false;}
         // One key per control: drop the key from any other control it was bound to.
         for (int a = 0; a < ACT_COUNT; a++)
@@ -200,6 +204,10 @@ bool crosshair_controls(Settings& s,const MenuInfo& info) {
     menu_ui::SeparatorText("Hit feedback");
     changed |= menu_ui::Checkbox("Show hit markers", &s.hitmarker_enabled);
     trace_crosshair_widget("hitmarker_enabled");
+    changed |= menu_ui::Checkbox("Damage Numbers", &s.damage_numbers);
+    trace_crosshair_widget("damage_numbers");
+    changed |= menu_ui::Checkbox("Kill Feed", &s.kill_feed);
+    trace_crosshair_widget("kill_feed");
     ImGui::BeginDisabled(!s.hitmarker_enabled);
     changed |= hitmarker_color("Hit color", s.hitmarker_hit_rgb);
     trace_crosshair_widget("hitmarker_hit_rgb", s.hitmarker_enabled);
@@ -366,6 +374,17 @@ bool tab_graphics(Settings& s, const MenuInfo& info) {
     }
     ImGui::BeginDisabled(!info.gpu_active);
     {
+        ImGui::SetNextItemWidth(260);
+        const char* format=s.wide_angle_comfort==0?menu_ui::text("Off"):"%d%%";
+        ch |= menu_ui::SliderInt("Wide-angle comfort", &s.wide_angle_comfort, 0, 100, format);
+        if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+            s.wide_angle_comfort=0;
+            ch=true;
+        }
+        help("Makes the middle of the scene larger while keeping the same horizontal coverage.\n"
+             "Curves some horizontal lines and crops the top and bottom near the center. GPU renderer. Right-click to reset.");
+    }
+    {
         static const char* kAaIds[] = {"off", "fxaa", "msaa2", "msaa4", "msaa8", "ssaa"};
         static const char* kAaNames[] = {"Off", "FXAA (fast, any GPU)", "MSAA 2x", "MSAA 4x", "MSAA 8x",
                                          "Supersampling (2x resolution)"};
@@ -450,7 +469,7 @@ bool tab_hotkeys(Settings& s) {
         ImGui::EndTable();
     }
     if(menu_ui::Button("Reset multiplayer shortcuts")){s.reset_multiplayer();g_cap.active=false;g_capture_warning=nullptr;changed=true;
-        if(s.multiplayer[MP_CHAT][0].type==Bind::NONE || s.multiplayer[MP_PING][0].type==Bind::NONE || s.multiplayer[MP_PING][1].type==Bind::NONE || s.multiplayer[MP_ROSTER][0].type==Bind::NONE)
+        if(s.multiplayer[MP_CHAT][0].type==Bind::NONE || s.multiplayer[MP_PING][1].type==Bind::NONE || s.multiplayer[MP_ROSTER][0].type==Bind::NONE)
             g_capture_warning="Some multiplayer defaults conflict with your gameplay bindings and remain unbound.";
     }trace_crosshair_widget("mp_reset");
     menu_ui::SeparatorText("System shortcuts");
@@ -536,7 +555,8 @@ bool tab_keyboard(Settings& s) {
         menu_ui::TableSetupColumn("Secondary", ImGuiTableColumnFlags_WidthStretch, 1.0f);
         menu_ui::TableSetupColumn("Third", ImGuiTableColumnFlags_WidthStretch, 1.0f);
         ImGui::TableHeadersRow();
-        for (int a = 0; a < ACT_COUNT; a++) {
+        for (int row = 0; row < ACT_COUNT; row++) {
+            const int a = row < 2 ? ACT_HAND_GRENADE + row : row - 2;
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
@@ -544,6 +564,8 @@ bool tab_keyboard(Settings& s) {
             for (int k = 0; k < Settings::kKbSlots; k++) {
                 ImGui::TableSetColumnIndex(1 + k);
                 if (bind_button(s.kb[a][k], false, a, k)) { s.kb[a][k] = Bind{}; ch = true; }
+                if (a == ACT_HAND_GRENADE && trace_crosshair_ui())
+                    trace_crosshair_widget("hand_grenade_key_" + std::to_string(k));
             }
         }
         ImGui::EndTable();
@@ -762,7 +784,7 @@ bool tab_gamepad(Settings& s, const MenuInfo& info) {
         menu_ui::TableSetupColumn("GameCube control", ImGuiTableColumnFlags_WidthStretch, 1.2f);
         menu_ui::TableSetupColumn("Controller", ImGuiTableColumnFlags_WidthStretch, 1.4f);
         ImGui::TableHeadersRow();
-        for (int a = kFirstButtonAction; a < ACT_COUNT; a++) {
+        for (int a = kFirstButtonAction; a < ACT_HAND_GRENADE; a++) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             ImGui::AlignTextToFramePadding();
@@ -892,11 +914,11 @@ bool draw_menu(Settings& s, const MenuInfo& info) {
     bool ch = false;
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImVec2 size(std::min(760.f, vp->Size.x - 40), std::min(640.f, vp->Size.y - 40));
-    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Once, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(1.0f);
     bool open = true;
-    menu_ui::Begin("Settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+    menu_ui::Begin("Settings", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
                                         ImGuiWindowFlags_NoSavedSettings);
     if(trace_crosshair_ui()){g_crosshair_ui_window_a=ImGui::GetWindowPos();const auto bounds=ImGui::GetWindowSize();g_crosshair_ui_window_b={g_crosshair_ui_window_a.x+bounds.x,g_crosshair_ui_window_a.y+bounds.y};const auto list=ImGui::GetWindowDrawList();g_crosshair_ui_clip_a=list->GetClipRectMin();g_crosshair_ui_clip_b=list->GetClipRectMax();}
     menu_ui::TextColored(kAccent, "SERIOUS SAM: NEXT ENCOUNTER NATIVE - Settings");
@@ -939,7 +961,9 @@ bool draw_menu(Settings& s, const MenuInfo& info) {
         trace_crosshair_widget("tab_hd");
         if (hd_tab) { ch |= tab_hd(s, info); ImGui::EndTabItem(); }
         if (menu_ui::BeginTabItem("Audio", nullptr, g_select_tab == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("##a"); ch |= tab_audio(s); ImGui::EndChild(); ImGui::EndTabItem(); }
-        if (menu_ui::BeginTabItem("Keyboard & Mouse", nullptr, g_select_tab == 2 ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("##k"); ch |= tab_keyboard(s); ImGui::EndChild(); ImGui::EndTabItem(); }
+        const bool keyboard_tab = menu_ui::BeginTabItem("Keyboard & Mouse", nullptr, g_select_tab == 2 ? ImGuiTabItemFlags_SetSelected : 0);
+        trace_crosshair_widget("tab_keyboard");
+        if (keyboard_tab) { ImGui::BeginChild("##k"); ch |= tab_keyboard(s); ImGui::EndChild(); ImGui::EndTabItem(); }
         if (menu_ui::BeginTabItem("Gamepad", nullptr, g_select_tab == 3 ? ImGuiTabItemFlags_SetSelected : 0)) { ImGui::BeginChild("##p"); ch |= tab_gamepad(s, info); ImGui::EndChild(); ImGui::EndTabItem(); }
         const bool players_tab=menu_ui::BeginTabItem("Players",nullptr,g_select_tab==6?ImGuiTabItemFlags_SetSelected:0);trace_crosshair_widget("tab_players");
         if(players_tab){ImGui::BeginChild("##pl");ch|=tab_players(s,info);ImGui::EndChild();ImGui::EndTabItem();}

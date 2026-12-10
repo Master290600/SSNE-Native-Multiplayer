@@ -2,6 +2,7 @@
 // HTTPS transport and archive extraction are local fixture adapters; this test
 // does not validate a real archive, execute a tool, or run a game.
 #include "../launcher/src/updater.h"
+#include "../launcher/src/update_menu_status.h"
 #include "../launcher/src/launcher_json.h"
 #include "../launcher/src/runtime_kit.h"
 #include "../launcher/src/platform.h"
@@ -81,6 +82,8 @@ void refusal_before_replacement(const fs::path& base,const fs::path& incoming,co
 }
 }
 namespace platform {
+ExclusiveFileLock::ExclusiveFileLock(const fs::path&) : handle_(0) {}
+ExclusiveFileLock::~ExclusiveFileLock() {}
 bool download(const std::string& url,const std::string& path,const std::function<bool(uint64_t,uint64_t)>& progress,std::string& error){
     ++downloads;if(!feed_fixture.empty() && url==updater::release_feed_url()){put(fs::u8path(path),feed_fixture);error.clear();return true;}if(url!="fixture://package"){error="network is disabled in CPU fixture";return false;}if(progress&&!progress(1,1)){error="cancelled";return false;}put(fs::u8path(path),"local archive adapter placeholder");error.clear();return true;
 }
@@ -115,6 +118,22 @@ int main(int argc,char** argv){try{
     feed_fixture="{\"tag_name\":\"v1.2.7.202\",\"assets\":[{\"browser_download_url\":\"fixture://"+feed_asset+"\"}]}";
     updater::Release feed_release;std::string feed_error;
     check(updater::check(feed_release,feed_error) && feed_release.version=="1.2.7.202" && feed_release.asset_name==feed_asset,"Own-project feed did not resolve the expected version and OS asset: "+feed_error);
+    Temp menu_cache;
+    const auto official = std::string("https://github.com/") + SSNE_UPDATE_REPOSITORY + "/releases/download/";
+    feed_fixture = "{\"tag_name\":\"v99.1.0\",\"assets\":[{\"browser_download_url\":\"" +
+        official + "v99.1.0/" + feed_asset + "\"}]}";
+    const auto calls = downloads;
+    check(updater::check_cached(S(menu_cache.path), feed_release, feed_error) && feed_release.version=="99.1.0",
+          "menu offer must use the installed launcher's own release check");
+    check(updater::check_cached(S(menu_cache.path), feed_release, feed_error) && downloads == calls + 1,
+          "recent release check should be reused rather than refreshing the feed");
+    const auto status = launcher::update_menu::read(menu_cache.path / launcher::update_menu::cache_name);
+    check(status && status->installed==updater::current_version() && status->available=="99.1.0",
+          "main menu cannot read the launcher's update offer");
+    put(menu_cache.path / launcher::update_menu::cache_name,
+        "SSNE-MENU-UPDATE-1\n" + std::string(updater::current_version()) + "\n\n\n\n");
+    check(!updater::check_cached(S(menu_cache.path), feed_release, feed_error) && downloads == calls + 1,
+          "a recent no-update response should also be reused");
     feed_fixture.clear();
     Temp temp;std::string error;const auto base=temp.path/"standard",incoming=temp.path/"incoming";seed_base(base,false);fs::create_directory(incoming);
     check(!updater::validate_package(S(base),S(incoming),error)&&error.find("no SSNE-RECOOP-Native")!=std::string::npos,"missing launcher accepted");

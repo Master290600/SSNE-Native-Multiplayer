@@ -64,15 +64,15 @@ inline Selection selection(PPCContext& ctx,uint32_t gui,uint32_t scratch){
     if(!readable(result.variable,0x28))return {};
     result.model=mem_read32(result.variable+0x24);return result;
 }
-inline bool list_child(uint32_t root,uint32_t scratch){
+inline bool list_child(uint32_t root,uint32_t scratch,unsigned child_id=enum_id){
     const auto descriptor=mem_read32(root+0x1c);
     if(!readable(descriptor,0x48))return false;
     const auto count=mem_read16(descriptor+6);const auto children=mem_read32(descriptor+0x44);
     if(!count || count>child_capacity || !readable(children,count*4))return false;
-    for(unsigned i=0;i<count;++i)if(mem_read32(children+i*4)==enum_id)return true;
+    for(unsigned i=0;i<count;++i)if(mem_read32(children+i*4)==child_id)return true;
     if(count==child_capacity)return false;
     for(unsigned i=0;i<count;++i)mem_write32(scratch+128+i*4,mem_read32(children+i*4));
-    mem_write32(scratch+128+count*4,enum_id);
+    mem_write32(scratch+128+count*4,child_id);
     mem_write32(descriptor+0x44,scratch+128);mem_write16(descriptor+6,uint16_t(count+1));return true;
 }
 inline bool prepare(PPCContext& ctx,uint32_t gui,uint32_t scratch){

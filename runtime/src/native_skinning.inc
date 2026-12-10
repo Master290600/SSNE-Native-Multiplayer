@@ -74,6 +74,22 @@ bool has_hd_shotgun_shells(uint32_t model) {
     return named_bone(bone,"Barrel",sizeof("Barrel")) && mem_read32(bone+8)==13;
 }
 
+bool skin_index_range(uint32_t address,unsigned count,uint32_t output_bytes) {
+    if(!count)return true;
+    if(output_bytes<12)return false;
+    const auto maximum=(output_bytes-12)/12;
+    // The full index array has already been checked as ordinary guest RAM.
+    // Scan it contiguously, without repeating address-space checks per index.
+    const auto* indices=host_ptr(address);
+    unsigned outside=0;
+    for(unsigned i=0;i<count;++i){
+        uint32_t word;
+        std::memcpy(&word,indices+i*4,sizeof(word));
+        outside|=SSNE_BSWAP32(word)>maximum;
+    }
+    return outside==0;
+}
+
 // Validate before the first write. Exotic overlapping buffers, non-F32 GQRs,
 // zero-count groups and out-of-range indices retain the translated path.
 bool supported(PPCContext& c) {
@@ -85,16 +101,25 @@ bool supported(PPCContext& c) {
     const auto norm=c.r[5]?mem_read32(c.r[5]):0,nbytes=c.r[5]?mem_read32(c.r[5]+4):0;
     if(pbytes>4*1024*1024 || nbytes>4*1024*1024 || !ram(pos,pbytes) || (c.r[5] && !ram(norm,nbytes)))return false;
     const auto scratch=mem_read32(0x802ABAD4u);
+    static const bool scan_indices=[] {
+        const auto* mode=std::getenv("SSNE_NATIVE_SKIN_PREFLIGHT");
+        return !mode || std::strcmp(mode,"0")!=0;
+    }();
     uint32_t max_count=0,groups=0;
     for(auto bone=mem_read32(data+0x30);bone;bone=mem_read32(bone)) {
         if(++groups>256 || !ram(bone,0x34))return false;
         const auto n=mem_read32(bone+12),nn=c.r[5]?mem_read32(bone+40):0;
         if(!n || n>8192 || nn>8192)return false;
         max_count=std::max(max_count,std::max(n,nn));
-        if(!ram(mem_read32(bone+16),uint64_t(n)*12) || !ram(mem_read32(bone+20),uint64_t(n)*4) || !ram(mem_read32(bone+24),uint64_t(n)*4))return false;
-        if(nn && (!ram(mem_read32(bone+44),uint64_t(nn)*12) || !ram(mem_read32(bone+48),uint64_t(nn)*4)))return false;
-        for(unsigned i=0;i<n;++i)if(uint64_t(mem_read32(mem_read32(bone+20)+i*4))*12+12>pbytes)return false;
-        for(unsigned i=0;i<nn;++i)if(uint64_t(mem_read32(mem_read32(bone+48)+i*4))*12+12>nbytes)return false;
+        const auto indices=mem_read32(bone+20),normal_indices=nn?mem_read32(bone+48):0;
+        if(!ram(mem_read32(bone+16),uint64_t(n)*12) || !ram(indices,uint64_t(n)*4) || !ram(mem_read32(bone+24),uint64_t(n)*4))return false;
+        if(nn && (!ram(mem_read32(bone+44),uint64_t(nn)*12) || !ram(normal_indices,uint64_t(nn)*4)))return false;
+        if(scan_indices){
+            if(!skin_index_range(indices,n,pbytes) || !skin_index_range(normal_indices,nn,nbytes))return false;
+        }else{
+            for(unsigned i=0;i<n;++i)if(uint64_t(mem_read32(mem_read32(bone+20)+i*4))*12+12>pbytes)return false;
+            for(unsigned i=0;i<nn;++i)if(uint64_t(mem_read32(mem_read32(bone+48)+i*4))*12+12>nbytes)return false;
+        }
     }
     if(!ram(c.r[6],uint64_t(groups)*48) || (max_count && !ram(scratch,uint64_t(max_count)*12)))return false;
     const std::array<Range,3> outputs={cleared(pos,pbytes),cleared(norm,nbytes),Range{scratch,max_count*12}};

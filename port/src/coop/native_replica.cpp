@@ -1085,6 +1085,7 @@ bool NativeReplica::begin_presentation_native(const std::map<EntityId,EntityStat
     plan.clear();plan.reserve(entities.size()*128);
     auto& poses=buffers->poses;auto& pose_count=buffers->pose_count;
     auto next_pose=[&]() -> BorrowedPose& {if(pose_count==poses.size())poses.emplace_back();return poses[pose_count];};
+    ssne::ReplicaSirianChargeEffects sirian_charge_effects;
     const bool want_spans=render_bone_spans_enabled();bool vehicle_pose_words=false;
     auto& spans=buffers->spans;uint64_t next_ordinal=0;
     auto append=[&](uint32_t address,uint32_t value,bool replace){
@@ -1385,18 +1386,30 @@ bool NativeReplica::begin_presentation_native(const std::map<EntityId,EntityStat
                     const auto actor=local_address(player->first);
                     const auto view=presented_sirian_charge_view(object,e,actor);
                     const auto mask=presented_sirian_charge_mask(view,actor);
+                    const bool local_owner=readable(actor,0x790) &&
+                        mem_read32(actor+0x17C)==unsigned(ssne::netplay_local_player());
+                    const bool first_person=local_owner &&
+                        (view<native_energy_charge_world_view || view>=native_energy_charge_owner_view);
                     std::optional<std::array<float,3>> anchor;
-                    if(view && (view<native_energy_charge_world_view || view>=native_energy_charge_owner_view))
+                    if(first_person && view)
                         anchor=presented_sirian_charge_anchor(object,(view-1)%2,actor,player->second);
                     // 8007277C places +CC at the phase-zero muzzle plus
                     // native jitter and +134 at the muzzle itself. Shift
                     // only their translations and keep +144 in world space.
-                    if(mask || anchor)for(unsigned offset:{0xCCu,0x134u}){
+                    if(mask || first_person)for(unsigned offset:{0xCCu,0x134u}){
                         const auto proxy=mem_read32(object+offset);
                         const auto table=readable(proxy,0x38)?mem_read32(proxy):0;
                         const auto root=table?mem_read32(proxy+4):0;
                         if(!readable(table,0x30) || mem_read32(table+0x2C)!=0x8013E954u || !readable(root,48))continue;
                         if(mask && !append(proxy+0x30,*mask,true)){error="Invalid Sirian charge sphere view mask";return false;}
+                        // Owner-view identity comes from the projectile, even
+                        // if this frame lacks a weapon-bone presentation anchor.
+                        if(first_person) {
+                            sirian_charge_effects.owner=actor;
+                            auto& proxies=sirian_charge_effects.proxies;
+                            if(const auto free=std::find(proxies.begin(),proxies.end(),0u);free!=proxies.end())
+                                *free=proxy;
+                        }
                         if(anchor){
                             for(unsigned axis=0;axis<3;++axis){
                                 const auto address=root+12+axis*16;
@@ -1465,10 +1478,12 @@ bool NativeReplica::begin_presentation_native(const std::map<EntityId,EntityStat
     for(const auto& write:plan)mem_write32(write.address,write.value);
     for(size_t i=0;i<buffers->span_count;++i)std::memcpy(ssne::host_ptr(buffers->saved_spans[i].address),buffers->packed_spans[i].data(),buffers->packed_spans[i].size());
     for(size_t i=0;i<buffers->pose_count;++i){const auto& pose=buffers->poses[i];const bool ok=pose.weapon<0?ssne::replica_enemy_pose(pose.object,pose.model,pose.visual):ssne::replica_weapon_pose(pose.object,unsigned(pose.weapon),pose.hand,pose.visual);if(!ok){end_presentation();error="Client visual pose registration failed";return false;}}
+    ssne::set_replica_sirian_charge_effects(sirian_charge_effects);
     return true;
 }
 void NativeReplica::end_presentation(){
     if(!presentation_active_)return;
+    ssne::set_replica_sirian_charge_effects({});
     auto& buffers=presentation_reference_active_?presentation_reference_:presentation_scratch_;
     for(size_t i=0;i<buffers.pose_count;++i){const auto& pose=buffers.poses[i];const bool ok=pose.weapon<0?ssne::replica_enemy_pose(pose.object,pose.model,pose.original):ssne::replica_weapon_pose(pose.object,unsigned(pose.weapon),pose.hand,pose.original);if(!ok)ssne::fatal("Client presentation skeleton lifetime changed inside native render");}
     for(const auto& [address,value]:presentation_saved_)mem_write32(address,value);

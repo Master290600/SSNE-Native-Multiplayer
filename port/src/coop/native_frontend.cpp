@@ -34,6 +34,9 @@
 #include "invite_code.h"
 #include "ps2_content_identity.h"
 #include "native_profile_skin_select.h"
+#include "profile_gameplay_extras.h"
+#include "native_configuration.h"
+#include "ssne/exi.h"
 #include "native_survival_setup.h"
 namespace port::coop { unsigned native_root_id(uint32_t owner); namespace {
 constexpr unsigned group=0x148,title=group+1,first=group+2,description=group+6;
@@ -41,8 +44,11 @@ constexpr unsigned result_connection=0x151,lobby_start=0x152,lobby_connection=0x
 // The native GUI looks up children by ID across retained menu panels.
 constexpr unsigned no_custom_levels_label=0x16c;
 constexpr unsigned extended_levels_button=0x16e;
+constexpr unsigned profile_extras_button=0x16f, session_extras_button=0x170;
+constexpr unsigned player_settings_root=0x123;
+constexpr unsigned open_profile_extras=10, open_session_extras=11;
 constexpr uint32_t native_text_row_init=0x800F24D0;
-enum class Page {Closed,Home,Host,Join,Connecting,Error,Bots,Connection,Rooms,Options,BrowserTools,InviteHost,InviteJoin,InviteStatus,OnlineSetup,SessionOptions,Direct};
+enum class Page {Closed,Home,Host,Join,Connecting,Error,Bots,Connection,Rooms,Options,BrowserTools,InviteHost,InviteJoin,InviteStatus,OnlineSetup,SessionOptions,Direct,ProfileExtras,SessionExtras,ProfileCombat};
 enum class Edit {None,Address,Pin,Port,Name,Invitation,HostName};
 bool name_field(Edit field){return field==Edit::Name || field==Edit::HostName;}
 unsigned edit_limit(Edit field){return field==Edit::Pin?6u:field==Edit::Port?5u:field==Edit::Name?24u:field==Edit::HostName?32u:64u;}
@@ -51,6 +57,11 @@ void accept_edit(PPCContext& c);
 FrontText lobby_invitation_label();
 bool setup_restore_skin=false;
 std::string setup_profile_name;
+uint32_t editing_profile_extras=profile_gameplay_extras::no_profile;
+uint32_t player_settings_profile=profile_gameplay_extras::no_profile;
+uint32_t displayed_profile=profile_gameplay_extras::no_profile;
+profile_gameplay_extras::Settings displayed_extras;
+bool profile_extras_save_failed=false;
 NativeFrontendServices services;
 FrontendStartupReadiness startup_readiness;
 std::atomic<int> startup_language_override{-1};
@@ -64,7 +75,7 @@ void save_options(){
     if(services.options_path.empty())return;
     std::ofstream out(services.options_path,std::ios::binary|std::ios::trunc);
     out<<"SSNE-MP-2\n"<<std::quoted(options.name)<<' '<<options.enemies<<' '<<options.capacity<<' '<<options.pickups<<'\n'
-       <<std::quoted(options.host_name)<<' '<<std::quoted(options.pin)<<' '<<options.use_password<<' '<<options.skin<<'\n'<<host_endpoint.port<<'\n';out.close();
+       <<std::quoted(options.host_name)<<' '<<std::quoted(options.pin)<<' '<<options.use_password<<' '<<options.skin<<'\n'<<host_endpoint.port<<' '<<options.hand_grenades<<' '<<options.sprint<<' '<<options.mirrored_levels<<' '<<options.regeneration<<'\n';out.close();
     options_save_failed=!out;if(options_save_failed)ssne::log_message("[native-network-options] save failed");
 }
 
@@ -82,7 +93,7 @@ bool footer_root(unsigned id,unsigned root){
     if(id==lobby_connection || id==lobby_bots || id==lobby_start || id==lobby_map || id==lobby_ready_button || id==lobby_invite)return root==0x9A;
     return id==options_button && root==group;
 }
-bool has_options_button(){return page==Page::OnlineSetup || page==Page::Direct || page==Page::Connection || page==Page::Bots || page==Page::Options || page==Page::Rooms || page==Page::BrowserTools || page==Page::SessionOptions;}
+bool has_options_button(){return page==Page::OnlineSetup || page==Page::Direct || page==Page::Connection || page==Page::Bots || page==Page::Options || page==Page::Rooms || page==Page::BrowserTools || page==Page::SessionOptions || page==Page::ProfileExtras || page==Page::SessionExtras || page==Page::ProfileCombat;}
 FrontText edit_error=FrontText::Count;
 std::atomic<Edit> editing{Edit::None};std::atomic<uint64_t> input{0};
 std::atomic<unsigned> hotkey{0};unsigned action=99,skill=2,cursor=0;bool changing=false,local_mode=false,setup_seen=false,wait_release=false,notify_error=false,last_host=false,host_pin_initialized=false;
@@ -151,6 +162,24 @@ void retire_result_overlay(PPCContext& c,bool restore_focus){
     changing=was_changing;
 }
 const char* tr(FrontText id){return frontend_text(id,native_menu_language());}
+enum class ExtrasText { Title, Grenades, Sprint, MirroredLevels, On, Off, ProfileHelp, HostHelp, Combat, Regeneration, RegenHelp };
+const char* extras_text(ExtrasText id){
+    static constexpr std::array<std::array<const char*,3>,11> labels{{
+        {{"Gameplay Extras","Gameplay Extras","Options de gameplay"}},
+        {{"Hand grenades","Handgranaten","Grenades"}},
+        {{"Sprint","Sprint","Course rapide"}},
+        {{"Mirrored Levels","Gespiegelte Levels","Niveaux en miroir"}},
+        {{"On","An","Oui"}},{{"Off","Aus","Non"}},
+        {{"Applies to this profile's single-player games.","Gilt f\374r den Einzelspieler dieses Profils.","Pour les parties solo de ce profil."}},
+        {{"Applies to all players in this session.","Gilt f\374r alle Spieler dieser Sitzung.","Pour tous les joueurs de cette partie."}},
+        {{"Combat Rules","Kampfregeln","R\350gles de combat"}},
+        {{"Regeneration","Regeneration","R\351g\351n\351ration"}},
+        {{"Regenerates up to 50 HP after 3 seconds without damage.",
+          "Heilt bis 50 LP nach 3 Sekunden ohne Schaden.",
+          "R\351g\351n\350re jusqu'\340 50 PV apr\350s 3 secondes sans d\351g\342ts."}}
+    }};
+    return labels[unsigned(id)][native_menu_language()];
+}
 FrontText room_mode(unsigned mode){switch(mode){case 1:return FrontText::ModeCoop;case 2:return FrontText::ModeDeathmatch;case 3:return FrontText::ModeFlag;case 4:return FrontText::ModeBomb;case 5:return FrontText::Survival;default:return FrontText::AllModes;}}
 FrontText room_sort_label(){switch(room_sort){case LanRoomSort::Name:return FrontText::SortName;case LanRoomSort::Players:return FrontText::SortPlayers;case LanRoomSort::Mode:return FrontText::SortMode;case LanRoomSort::Map:return FrontText::SortMap;default:return FrontText::SortPing;}}
 std::string room_details(const FrontendRoom& r){
@@ -172,6 +201,33 @@ std::string room_rules(const FrontendRoom& r){
 }
 bool active(){return services.active && services.active();}
 bool host(){return services.host && services.host();}
+bool host_extras_entry(){return visible && page==Page::SessionOptions && active() && host();}
+bool on_gameplay_extras(){return page==Page::ProfileExtras || page==Page::SessionExtras || page==Page::ProfileCombat;}
+std::filesystem::path profile_extras_path(uint32_t id){
+    return profile_gameplay_extras::file(ssne::exi_memcard_path(),id);
+}
+uint32_t active_profile_id(){
+    const auto setup=read_native_configuration(native_global_configuration(),"GameSetup.Player1");
+    const auto found=setup.values.find("GameSetup.Player1.Profile");
+    if(found==setup.values.end())return profile_gameplay_extras::no_profile;
+    const auto* id=std::get_if<int64_t>(&found->second);
+    if(!id || *id<0 || *id>=profile_gameplay_extras::no_profile)return profile_gameplay_extras::no_profile;
+    return uint32_t(*id);
+}
+bool request_gameplay_extras(uint32_t owner,unsigned root,unsigned id,unsigned event){
+    if(id==profile_extras_button && root==player_settings_root){
+        if(event==22 && !active() && !visible && owner==gui)hotkey=open_profile_extras;
+        return true;
+    }
+    if(id==session_extras_button && root==group){
+        if(host_extras_entry() && owner==gui){
+            if(event==12)focus=5;
+            if(event==22)hotkey=open_session_extras;
+        }
+        return true;
+    }
+    return false;
+}
 bool name_only_options(){return options_return==Page::Join || options_return==Page::InviteJoin || (active() && !host());}
 void text(PPCContext& c,unsigned id,const std::string& value,unsigned index){
     if(index>=labels.size() || labels[index]==value)return;
@@ -277,14 +333,20 @@ void mouse_footer(PPCContext& c,uint32_t owner,unsigned root,unsigned id,unsigne
         if(offset>=480 && !found->second.extra){gui=saved_gui;in_pause=saved_pause;return;}
         const auto desc=offset>=480?found->second.extra+offset-480:found->second.memory+offset;auto node=item(c,id);const bool created=!node;
         if(!node){
-            for(unsigned k=0;k<88;++k)mem_write8(desc+k,mem_read8(registry.memory+(id==survival_button?2:7)*96+k));
+            const auto source=id==profile_extras_button
+                ?mem_read32(registry.definitions+0x128*4):registry.memory+(id==survival_button?2:7)*96;
+            if(!main_exit_native::readable(source,88)){
+                gui=saved_gui;in_pause=saved_pause;return;
+            }
+            for(unsigned k=0;k<88;++k)mem_write8(desc+k,mem_read8(source+k));
             mem_write16(desc+2,id);mem_write16(desc+4,root);mem_write16(desc+6,0);mem_write16(desc+8,0);mem_write32(desc+0x44,0);mem_write32(desc+0x48,0);
+            if(id==profile_extras_button)mem_write32(desc+0xc,mem_read32(desc+0xc)&~0x30u);
             // This child receives raw localized text below, never the cloned
             // pause row's original TDB caption during lazy initialization.
             mem_write32(desc+0x4c,0);
-            mem_write32(desc+0x2c,f2u(x));mem_write32(desc+0x30,f2u(y));if(id!=survival_button)mem_write32(desc+0x54,f2u(scale));
+            mem_write32(desc+0x2c,f2u(x));mem_write32(desc+0x30,f2u(y));if(id!=survival_button && id!=profile_extras_button)mem_write32(desc+0x54,f2u(scale));
             node=call(c,0x800F5940,desc,gui,parent);
-            if(node){bind(c,id,22);if(id==options_button || id==survival_button || id==custom_levels_button)bind(c,id,12);}
+            if(node){bind(c,id,22);if(id==options_button || id==survival_button || id==custom_levels_button || id==session_extras_button)bind(c,id,12);}
         }
         if(node){
             // The original factory copies its descriptor into the widget.
@@ -297,6 +359,14 @@ void mouse_footer(PPCContext& c,uint32_t owner,unsigned root,unsigned id,unsigne
                 // caption. Set our dynamic caption only after that step.
                 if(created || was_hidden)call(c,0x800FA3CC,node);
                 const std::string value=caption?caption:tr(label);const auto scratch=offset>=480?found->second.extra+1024+offset-480:found->second.memory+3584+offset;
+                if(id==profile_extras_button){
+                    if(!main_exit_native::current_text_matches(node,value)){
+                        for(unsigned i=0;i<=value.size();++i)mem_write8(scratch+i,i<value.size()?uint8_t(value[i]):0);
+                        const auto vt=mem_read32(node+0x5c);
+                        call(c,mem_read32(vt+0x74),node+int16_t(mem_read16(vt+0x70)),scratch);
+                    }
+                    gui=saved_gui;in_pause=saved_pause;return;
+                }
                 bool changed=created || was_hidden;for(unsigned i=0;i<=value.size() && i<90;++i)changed|=mem_read8(scratch+i)!=(i<value.size()?uint8_t(value[i]):0);
                 const auto retained=u2f(mem_read32(live_desc+0x54));
                 const float fitted=maximum>0 && !changed && retained>0 && retained<=scale?retained:scale;
@@ -344,12 +414,38 @@ void prepare_mouse_footers(PPCContext& c){
             main_online_native::ensure(c,gui,saved.extra+2944,tr(FrontText::Online));
         }
     }
-    if(gui && !active() && !visible && native_root_id(gui)==0xaf){
+    if(gui && !active() && !visible && native_root_id(gui)==profile_skin_native::root_id){
         if(prepare(c,false)){
             auto& saved=storage.at(gui);if(!saved.extra)saved.extra=call(c,0x80116084,saved.heap,8192);
-            if(saved.extra)profile_skin_native::prepare(c,gui,saved.extra+2560);
+            if(saved.extra){
+                const auto scratch=saved.extra+2560;
+                const bool valid=profile_skin_native::prepare(c,gui,scratch);
+                displayed_profile=valid?profile_skin_native::entries.at(gui).profile:profile_gameplay_extras::no_profile;
+            }
         }
-    }
+    }else if(gui && !active() && !visible && native_root_id(gui)==player_settings_root){
+        const auto id=player_settings_profile==profile_gameplay_extras::no_profile?active_profile_id():player_settings_profile;
+        const bool available=!profile_extras_path(id).empty();
+        if(available || item(c,profile_extras_button)){
+            uint32_t anchor=0;float x=100.f,y=-15.f;
+            for(unsigned id:{0x125u,0x126u,0x127u,0x128u}){
+                if(const auto node=item(c,id)){
+                    const auto definition=mem_read32(node+0x1c);
+                    if(main_exit_native::readable(definition,0x34)){
+                        const float row_y=u2f(mem_read32(definition+0x30));
+                        if(!anchor || row_y>y){anchor=node;x=u2f(mem_read32(definition+0x2c));y=row_y;}
+                    }
+                }
+            }
+            mouse_footer(c,gui,player_settings_root,profile_extras_button,1056,
+                         x,std::min(y+30.f,150.f),FrontText::None,available,true,.75f,0.f,extras_text(ExtrasText::Title));
+            if(auto found=storage.find(gui);found!=storage.end() && found->second.extra)
+                if(const auto root=item(c,player_settings_root),node=item(c,profile_extras_button);root && node){
+                    profile_skin_native::list_child(root,found->second.extra+1792,profile_extras_button);
+                    if(anchor)main_online_native::place_after(root,node,anchor);
+                }
+        }
+    }else displayed_profile=profile_gameplay_extras::no_profile;
     if(const auto custom_gui=custom_level_menu_gui();custom_gui && native_root_id(custom_gui)==0x4b){
         const bool available=custom_level_menu_available(c),has_levels=custom_level_menu_has_user_levels(c);
         const bool campaign=extended_level_menu_available(c);
@@ -423,6 +519,13 @@ void close(PPCContext& c,unsigned target){
     if(target==0x3d){return_main_requested=true;next_back={};}
     if(target)call(c,0x800F60A0,gui,target,0);changing=false;
 }
+void leave_gameplay_extras(PPCContext& c){
+    if(page==Page::ProfileCombat){show(c,Page::ProfileExtras);return;}
+    if(page==Page::SessionExtras){show(c,Page::SessionOptions);return;}
+    editing_profile_extras=profile_gameplay_extras::no_profile;
+    handoff_release=true;
+    close(c,player_settings_root);
+}
 void open_online(PPCContext& c,uint32_t owner,Page next=Page::Home){
     if(active() || changing || return_main_requested)return;
     gui=owner;in_pause=false;local_mode=false;setup_seen=false;action=99;main_idle_frames=0;
@@ -452,6 +555,8 @@ bool setup_event(PPCContext& c,uint32_t owner,unsigned id,unsigned event){
 }
 void select(PPCContext& c){
     const unsigned id=mem_read16(c.r[4]+0x18),event=mem_read32(c.r[4]+0x14);
+    if((id==profile_extras_button || id==session_extras_button) &&
+       request_gameplay_extras(c.r[3],native_root_id(c.r[3]),id,event))return;
     if(id==survival_setup_native::difficulty_enum && native_root_id(c.r[3])==0x64){if(event==14 && active() && host() && native_lobby_survival())survival_setup_native::changed(c,c.r[3]);return;}
     if(native_root_id(c.r[3])==group && setup_event(c,c.r[3],id,event))return;
     if(id==main_online_native::online_id && native_root_id(c.r[3])==0x3d){if(event==22)open_online(c,c.r[3]);return;}
@@ -466,7 +571,7 @@ void select(PPCContext& c){
     if(id==custom_levels_button){if(event==22)custom_level_menu_toggle(c,c.r[3]);return;}
     if(id==extended_levels_button){if(event==22)extended_level_menu_toggle(c,c.r[3]);return;}
     if(id==survival_button){if(event==12)survival_details(c,c.r[3]);if(event==22)hotkey=4;return;}
-    if(id==group){if(event==23 && !changing && visible){visible=false;editing=Edit::None;action=98;}return;}
+    if(id==group){if(event==23 && !changing && visible){if(!on_gameplay_extras())visible=false;editing=Edit::None;action=98;}return;}
     if(id==group+7 || id==group+8 || id==result_connection || id==lobby_connection || id==lobby_bots || id==options_button){if(!footer_root(id,native_root_id(c.r[3])))return;if(event==12 && id==options_button)focus=4;if(event==22)hotkey=id==options_button?3:(id==group+8 || id==lobby_bots)?2:1;return;}
     if(id>=first && id<first+4){if(event==12)focus=id-first;if(event==22 && editing==Edit::None && !wait_release)choose_frontend_action(id-first);return;}
     // Native Back restores this menu without calling open(A7). Reset
@@ -480,7 +585,9 @@ void select(PPCContext& c){
 void open(PPCContext& c){
     const auto root=c.r[3],id=c.r[4];
     FrontendStartupReadiness::Open opening(startup_readiness,root,id==0x3d);
-    if(id==0x3d){in_pause=false;local_mode=false;gui=root;}
+    if(id==0x3d){in_pause=false;local_mode=false;gui=root;player_settings_profile=profile_gameplay_extras::no_profile;}
+    if(id==player_settings_root && !active() && displayed_profile!=profile_gameplay_extras::no_profile)
+        player_settings_profile=displayed_profile;
     ssne_call_original(c,0x800F60A0,open_original);
     if(id==0x64)prepare_survival_setup(c,root,active() && host() && native_lobby_survival());
     if(id==0xA7 && !active()){gui=root;local_mode=true;setup_seen=true;}
@@ -534,7 +641,14 @@ void profile_body_tick(PPCContext& c){
     ssne_call_original(c,0x80100a18,profile_body_tick_original);
 }
 void gui_update(PPCContext& c){const auto owner=c.r[3];ssne_call_original(c,0x800F86C8,gui_update_original);online_setup_native::after_gui_update(c,owner);}
-void scene(PPCContext& c){const auto results=ssne::native_results();if(!engine_scope && active() && c.r[3]==3 && mem_read32(0x802DB7E8)==4 && paused && (!results || !results->active))action=97;ssne_call_original(c,0x80155568,scene_original);}
+void scene(PPCContext& c){
+    const auto results=ssne::native_results();
+    if(!engine_scope && active() && c.r[3]==3 && mem_read32(0x802DB7E8)==4 &&
+       paused && (!results || !results->active))action=97;
+    if(!engine_scope && !active() && c.r[3]==4 && services.entering_singleplayer)
+        services.entering_singleplayer();
+    ssne_call_original(c,0x80155568,scene_original);
+}
 void resume(PPCContext& c){if(ssne::native_results_presenting() && gui==ssne::native_results_menu()){retire_result_overlay(c,true);return;}if(in_pause){call(c,0x800F9978,gui,0x129,0x134,c.r[13]-0x53a0);}else resume_native_lobby(c);}
 void release_transfer_pause(PPCContext& c){
     if(!transfer_pause_gui)return;
@@ -741,6 +855,31 @@ void update(PPCContext& c){
         heading=FrontText::Options;
         buttons={std::string(tr(FrontText::Enemies))+": "+frontend_factor_value(options.enemies,native_menu_language()),std::string(tr(FrontText::AmmoCapacity))+": "+frontend_ammo_capacity_value(options.capacity,native_menu_language()),std::string(tr(FrontText::AmmoPickups))+": "+frontend_factor_value(options.pickups,native_menu_language()),tr(FrontText::Bots)};
         hint=tr(FrontText::RulesHelp);break;
+    case Page::ProfileExtras:
+    case Page::SessionExtras: {
+        const bool profile=page==Page::ProfileExtras;
+        const bool enabled=profile?displayed_extras.hand_grenades:options.hand_grenades;
+        buttons[0]=std::string(extras_text(ExtrasText::Grenades)) + ": " + extras_text(enabled?ExtrasText::On:ExtrasText::Off);
+        const bool sprint_enabled=profile?displayed_extras.sprint:options.sprint;
+        buttons[1]=std::string(extras_text(ExtrasText::Sprint)) + ": " + extras_text(sprint_enabled?ExtrasText::On:ExtrasText::Off);
+        const bool mirrored=profile?displayed_extras.mirrored_levels:options.mirrored_levels;
+        buttons[2]=std::string(extras_text(ExtrasText::MirroredLevels)) + ": " + extras_text(mirrored?ExtrasText::On:ExtrasText::Off);
+        buttons[3]=profile ? extras_text(ExtrasText::Combat) :
+            std::string(extras_text(ExtrasText::Regeneration)) + ": " + extras_text(options.regeneration?ExtrasText::On:ExtrasText::Off);
+        hint=(profile?profile_extras_save_failed:options_save_failed)?tr(FrontText::SaveFailed):
+                extras_text(profile?ExtrasText::ProfileHelp:ExtrasText::RegenHelp);
+        break;
+    }
+    case Page::ProfileCombat: {
+        const auto language=native_menu_language();
+        buttons={std::string(extras_text(ExtrasText::Regeneration)) + ": " +
+                    extras_text(displayed_extras.regeneration?ExtrasText::On:ExtrasText::Off),
+                 std::string(tr(FrontText::Enemies)) + ": " + frontend_factor_value(displayed_extras.enemies,language),
+                 std::string(tr(FrontText::AmmoCapacity)) + ": " + frontend_ammo_capacity_value(displayed_extras.capacity,language),
+                 std::string(tr(FrontText::AmmoPickups)) + ": " + frontend_factor_value(displayed_extras.pickups,language)};
+        hint=profile_extras_save_failed ? tr(FrontText::SaveFailed) : extras_text(ExtrasText::RegenHelp);
+        break;
+    }
     case Page::Options:{
         const bool name_only=name_only_options();heading=name_only?FrontText::PlayerOptions:FrontText::Options;
         buttons[0]=std::string(tr(FrontText::PlayerName))+": "+field(Edit::Name,options.name.empty()?tr(FrontText::ProfileName):options.name);
@@ -779,11 +918,14 @@ void update(PPCContext& c){
         heading=FrontText::BrowserOptions;buttons={tr(FrontText::Refresh),std::string(tr(FrontText::Sort))+": "+tr(room_sort_label()),std::string(tr(FrontText::Filter))+": "+tr(room_filter.mode?room_mode(room_filter.mode):FrontText::AllModes),tr(FrontText::Back)};hint=room_details_selection?room_rules(*room_details_selection):tr(FrontText::RoomsHelp);break;
     default:return;
     }
-    mouse_footer(c,gui,group,options_button,384,-200.f,160.f,page==Page::Direct?FrontText::Back:page==Page::Rooms?FrontText::BrowserOptions:page==Page::BrowserTools?(room_filter.hide_full?FrontText::AllRooms:FrontText::AvailableOnly):(page==Page::Options || page==Page::OnlineSetup || page==Page::SessionOptions || page==Page::Bots)?FrontText::Back:(active() && !host())?FrontText::PlayerOptions:FrontText::Options,has_options_button());
+    if(host_extras_entry() || item(c,session_extras_button))
+        mouse_footer(c,gui,group,session_extras_button,1152,200.f,160.f,
+                     FrontText::None,host_extras_entry(),true,.55f,185.f,extras_text(ExtrasText::Title));
+    mouse_footer(c,gui,group,options_button,384,-200.f,160.f,page==Page::Direct?FrontText::Back:page==Page::Rooms?FrontText::BrowserOptions:page==Page::BrowserTools?(room_filter.hide_full?FrontText::AllRooms:FrontText::AvailableOnly):(page==Page::Options || page==Page::OnlineSetup || page==Page::SessionOptions || page==Page::Bots || on_gameplay_extras())?FrontText::Back:(active() && !host())?FrontText::PlayerOptions:FrontText::Options,has_options_button());
     const bool first_room_arrived=page==Page::Rooms && labels[1].empty() && !buttons[0].empty();
     const bool room_focus_missing=page==Page::Rooms && focus<4 && buttons[focus].empty();
     const bool connection_focus_missing=page==Page::Connection && focus<4 && buttons[focus].empty();
-    if(editing!=Edit::None)hint=edit_error!=FrontText::Count?tr(edit_error):editing==Edit::Invitation?invitation_display(field(Edit::Invitation,invitation_code))+"\n"+tr(FrontText::Typing):tr(name_field(editing)?FrontText::NameTyping:FrontText::Typing);text(c,title,tr(heading),0);for(unsigned i=0;i<4;++i){text(c,first+i,buttons[i],i+1);if(const auto node=item(c,first+i)){const auto d=mem_read32(node+0x1c);const auto flags=mem_read32(d+0xc);mem_write32(d+0xc,(flags&~0x30u)|(buttons[i].empty()?0x30u:((page==Page::Connecting && i!=3) || (page==Page::Options && active() && (i==0 || !host())) || (page==Page::SessionOptions && (!active() || !host())))?0x10u:0u));}}text(c,description,hint,5);online_widgets(c);
+    if(editing!=Edit::None)hint=edit_error!=FrontText::Count?tr(edit_error):editing==Edit::Invitation?invitation_display(field(Edit::Invitation,invitation_code))+"\n"+tr(FrontText::Typing):tr(name_field(editing)?FrontText::NameTyping:FrontText::Typing);text(c,title,on_gameplay_extras()?extras_text(page==Page::ProfileCombat?ExtrasText::Combat:ExtrasText::Title):tr(heading),0);for(unsigned i=0;i<4;++i){text(c,first+i,buttons[i],i+1);if(const auto node=item(c,first+i)){const auto d=mem_read32(node+0x1c);const auto flags=mem_read32(d+0xc);mem_write32(d+0xc,(flags&~0x30u)|(buttons[i].empty()?0x30u:((page==Page::Connecting && i!=3) || (page==Page::Options && active() && (i==0 || !host())) || (page==Page::SessionOptions && (!active() || !host())))?0x10u:0u));}}text(c,description,hint,5);online_widgets(c);
     // Native OpenPanel can deliver its deferred default-row focus after our
     // initial show(). Once status rows are disabled, keep its only action on
     // Cancel so keyboard/controller confirmation cannot select a status line.
@@ -823,12 +965,28 @@ bool native_frontend_startup_ready(){
 void configure_native_startup_language(int language){startup_language_override.store(language>=-1 && language<=2?language:-1,std::memory_order_relaxed);}
 unsigned native_menu_language(){const auto language=mem_read32(0x802DB838);return language<3?language:0;}
 MultiplayerOptions native_frontend_options(){return options;}
+profile_gameplay_extras::Settings native_profile_rules(){
+    return profile_gameplay_extras::read(profile_extras_path(active_profile_id()));
+}
+bool native_profile_hand_grenades_enabled(){
+    return profile_gameplay_extras::hand_grenades(profile_extras_path(active_profile_id()));
+}
+bool native_profile_sprint_enabled(){
+    return profile_gameplay_extras::sprint(profile_extras_path(active_profile_id()));
+}
+bool native_profile_mirrored_levels_enabled(){
+    return profile_gameplay_extras::mirrored_levels(profile_extras_path(active_profile_id()));
+}
 void configure_native_frontend(NativeFrontendServices value){waiting_for_host_world=false;transfer_lobby_gui=0;services=std::move(value);
     startup_readiness.reset();
     options={};if(!services.options_path.empty()){
         std::ifstream in(services.options_path,std::ios::binary);std::string magic;MultiplayerOptions saved;
         std::error_code ec;const auto size=std::filesystem::file_size(services.options_path,ec);
-        if(in && !ec && size<=4096 && in.peek()!=EOF){std::getline(in,magic);if((magic=="SSNE-MP-1" || magic=="SSNE-MP-2") && (in>>std::quoted(saved.name)>>saved.enemies>>saved.capacity>>saved.pickups)){if(magic=="SSNE-MP-2")in>>std::quoted(saved.host_name)>>std::quoted(saved.pin)>>saved.use_password>>saved.skin;if(in && valid_multiplayer_options(saved)){options=std::move(saved);unsigned saved_port=0;if(in>>saved_port && saved_port>0 && saved_port<=65535)host_endpoint.port=saved_port;}}}
+        if(in && !ec && size<=4096 && in.peek()!=EOF){std::getline(in,magic);if((magic=="SSNE-MP-1" || magic=="SSNE-MP-2") && (in>>std::quoted(saved.name)>>saved.enemies>>saved.capacity>>saved.pickups)){if(magic=="SSNE-MP-2")in>>std::quoted(saved.host_name)>>std::quoted(saved.pin)>>saved.use_password>>saved.skin;if(in && valid_multiplayer_options(saved)){options=std::move(saved);unsigned saved_port=0;if(in>>saved_port && saved_port>0 && saved_port<=65535)host_endpoint.port=saved_port;
+            unsigned hand_grenades=1;if(in>>hand_grenades && hand_grenades<=1){options.hand_grenades=hand_grenades!=0;
+                unsigned sprint=0;if(in>>sprint && sprint<=1){options.sprint=sprint!=0;
+                    unsigned mirrored_levels=0;if(in>>mirrored_levels && mirrored_levels<=1)options.mirrored_levels=mirrored_levels!=0;
+                    unsigned regeneration=0;if(in>>regeneration && regeneration<=1)options.regeneration=regeneration!=0;}}}}}
     }
 if(getenv("SSNE_TEST_HIDDEN"))if(const auto port=getenv("SSNE_NATIVE_MENU_PORT")){const auto n=std::strtol(port,nullptr,10);if(n>0 && n<=65535)host_endpoint.port=endpoint.port=unsigned(n);}}
 void install_native_frontend(){
@@ -922,6 +1080,7 @@ bool native_frontend_mouse_allowed(uint32_t owner,uint32_t node,uint16_t root,ui
        (mem_read32(mem_read32(node+0x1c)+0xc)&0x10u))))return false;
     if(visible){
         if(owner!=gui || root!=group)return false;
+        if(id==session_extras_button && !host_extras_entry())return false;
         if(id>=first && id<first+4){
             if(labels[id-first+1].empty() || (page==Page::Connecting && id!=first+3))return false;
             if((page==Page::Options && active() && (id==first || !host())) || (page==Page::Bots && id!=first+3 && !host()) || (page==Page::SessionOptions && (!active() || !host())) || (page==Page::Connection && id==first+1 && !host()))return false;
@@ -944,6 +1103,7 @@ bool native_frontend_mouse_allowed(uint32_t owner,uint32_t node,uint16_t root,ui
     return scene==4 && ssne::local_information_open() && owner==ssne::native_gameplay_gui();
 }
 bool native_frontend_mouse_event(PPCContext& c,uint32_t owner,uint32_t,uint16_t root,uint16_t id,unsigned event){
+    if(request_gameplay_extras(owner,root,id,event))return true;
     if(root==group && setup_event(c,owner,id,event))return true;
     if(root==0x3d && id==main_online_native::online_id){if(event==22)open_online(c,owner);return true;}
     if(root==0x3d && id==main_exit_native::exit_id){if(event==22 && services.request_quit)services.request_quit();return true;}
@@ -1040,10 +1200,28 @@ void native_frontend_frame(PPCContext& c){
     if(getenv("SSNE_TEST_HIDDEN")){
         static uint64_t accepted=0;
         if(const auto path=getenv("SSNE_NATIVE_MENU_COMMAND")){std::ifstream f(path);uint64_t sequence;std::string command;if(f>>sequence>>command && sequence>accepted){if(command=="text"){std::string value;std::getline(f,value);native_frontend_text_input(value.empty()?value:value.substr(1));}else if(command=="key"){unsigned key;if(f>>key)native_frontend_edit_key(key);}accepted=sequence;}}
-        if(getenv("SSNE_DEV_NATIVE_MENU") && !ssne::perf::fixture_quiet.load(std::memory_order_relaxed)){const auto shared=services.shared_options?services.shared_options():options;const auto invite=invitation_status();const auto& displayed=(host() || page==Page::Host)?host_endpoint:endpoint;std::ofstream out("native-menu-state.json.pending");out<<"{\"page\":"<<unsigned(page)<<",\"visible\":"<<visible<<",\"editing\":"<<unsigned(editing.load())<<",\"language\":"<<native_menu_language()<<",\"port\":"<<displayed.port<<",\"pin\":\""<<displayed.pin<<"\",\"address\":\""<<displayed.address<<"\",\"active\":"<<active()<<",\"invitation_host_pending\":"<<invitation_host_pending()<<",\"invitation_copy_state\":"<<unsigned(invite.copy_state)<<",\"invitation_copy_sequence\":"<<invite.copy_sequence<<",\"invitation_code\":"<<quoted_json(invite.code)<<",\"host\":"<<host()<<",\"scene\":"<<mem_read32(0x802DB7E8)<<",\"lobby\":"<<native_lobby_visible()<<",\"runtime_ready\":"<<ssne::netplay_world_ready()<<",\"local_slot\":"<<own<<",\"info\":"<<ssne::local_information_open()<<",\"movie\":"<<ssne::native_movie_presenting()<<",\"pause\":"<<paused<<",\"survival_mode\":"<<native_lobby_survival()<<",\"game_mode\":"<<mem_read32(c.r[13]-0x69d4)<<",\"mode_preview\":"<<(native_root_id()==0xA7 && native_focus_id()==survival_button)<<",\"native_focus\":"<<native_focus_id()<<",\"native_root\":"<<native_root_id()<<",\"returning\":"<<return_main_requested<<",\"gui\":"<<gui<<",\"gui_port\":"<<(gui?int16_t(mem_read16(gui+0x84)):-2)<<",\"wait_release\":"<<wait_release<<",\"input\":"<<uint16_t(input.load())<<",\"focus\":"<<focus<<",\"skill\":"<<skill<<",\"enemy_factor\":"<<options.enemies<<",\"ammo_capacity\":"<<options.capacity<<",\"pickup_factor\":"<<options.pickups<<",\"shared_enemies\":"<<shared.enemies<<",\"shared_capacity\":"<<shared.capacity<<",\"shared_pickups\":"<<shared.pickups<<",\"name_bytes\":"<<options.name.size()<<",\"players\":"<<(services.players?services.players():0)<<",\"bots\":"<<(host() && services.bot?services.bot(0,skill):0)<<",\"rooms\":"<<(services.rooms?services.rooms().size():0)<<",\"scanning\":"<<(services.scanning && services.scanning())<<",\"room_focus_matches\":"<<(page!=Page::Rooms || native_focus_id()==first+focus)<<",\"results_root\":"<<(ssne::native_results_presenting()?native_root_id(ssne::native_results_menu()):65535u)<<"}";out.close();std::remove("native-menu-state.json");std::rename("native-menu-state.json.pending","native-menu-state.json");}
+        if(getenv("SSNE_DEV_NATIVE_MENU") && !ssne::perf::fixture_quiet.load(std::memory_order_relaxed)){const auto shared=services.shared_options?services.shared_options():options;const auto invite=invitation_status();const auto& displayed=(host() || page==Page::Host)?host_endpoint:endpoint;std::ofstream out("native-menu-state.json.pending");out<<"{\"page\":"<<unsigned(page)<<",\"visible\":"<<visible<<",\"editing\":"<<unsigned(editing.load())<<",\"language\":"<<native_menu_language()<<",\"port\":"<<displayed.port<<",\"pin\":\""<<displayed.pin<<"\",\"address\":\""<<displayed.address<<"\",\"active\":"<<active()<<",\"invitation_host_pending\":"<<invitation_host_pending()<<",\"invitation_copy_state\":"<<unsigned(invite.copy_state)<<",\"invitation_copy_sequence\":"<<invite.copy_sequence<<",\"invitation_code\":"<<quoted_json(invite.code)<<",\"host\":"<<host()<<",\"scene\":"<<mem_read32(0x802DB7E8)<<",\"lobby\":"<<native_lobby_visible()<<",\"runtime_ready\":"<<ssne::netplay_world_ready()<<",\"local_slot\":"<<own<<",\"info\":"<<ssne::local_information_open()<<",\"movie\":"<<ssne::native_movie_presenting()<<",\"pause\":"<<paused<<",\"survival_mode\":"<<native_lobby_survival()<<",\"game_mode\":"<<mem_read32(c.r[13]-0x69d4)<<",\"mode_preview\":"<<(native_root_id()==0xA7 && native_focus_id()==survival_button)<<",\"native_focus\":"<<native_focus_id()<<",\"native_root\":"<<native_root_id()<<",\"returning\":"<<return_main_requested<<",\"gui\":"<<gui<<",\"gui_port\":"<<(gui?int16_t(mem_read16(gui+0x84)):-2)<<",\"wait_release\":"<<wait_release<<",\"input\":"<<uint16_t(input.load())<<",\"focus\":"<<focus<<",\"skill\":"<<skill<<",\"enemy_factor\":"<<options.enemies<<",\"profile_extras_id\":"<<(editing_profile_extras!=profile_gameplay_extras::no_profile?editing_profile_extras:displayed_profile)<<",\"profile_hand_grenades\":"<<displayed_extras.hand_grenades<<",\"host_hand_grenades\":"<<options.hand_grenades<<",\"shared_hand_grenades\":"<<shared.hand_grenades<<",\"profile_sprint\":"<<displayed_extras.sprint<<",\"host_sprint\":"<<options.sprint<<",\"shared_sprint\":"<<shared.sprint<<",\"profile_mirrored_levels\":"<<displayed_extras.mirrored_levels<<",\"host_mirrored_levels\":"<<options.mirrored_levels<<",\"shared_mirrored_levels\":"<<shared.mirrored_levels<<",\"ammo_capacity\":"<<options.capacity<<",\"pickup_factor\":"<<options.pickups<<",\"shared_enemies\":"<<shared.enemies<<",\"shared_capacity\":"<<shared.capacity<<",\"shared_pickups\":"<<shared.pickups<<",\"name_bytes\":"<<options.name.size()<<",\"players\":"<<(services.players?services.players():0)<<",\"bots\":"<<(host() && services.bot?services.bot(0,skill):0)<<",\"rooms\":"<<(services.rooms?services.rooms().size():0)<<",\"scanning\":"<<(services.scanning && services.scanning())<<",\"room_focus_matches\":"<<(page!=Page::Rooms || native_focus_id()==first+focus)<<",\"results_root\":"<<(ssne::native_results_presenting()?native_root_id(ssne::native_results_menu()):65535u)<<"}";out.close();std::remove("native-menu-state.json");std::rename("native-menu-state.json.pending","native-menu-state.json");}
     }
     if(notify_error && !return_main_requested && !active() && gui && mem_read32(0x802DB7E8)==3){notify_error=false;open_online(c,gui,Page::Error);}
     const auto requested=hotkey.exchange(0);
+    if(requested==open_profile_extras){
+        if(gui && !active() && !visible && native_root_id()==player_settings_root){
+            const auto id=player_settings_profile==profile_gameplay_extras::no_profile?active_profile_id():player_settings_profile;
+            const auto card_path=profile_extras_path(id);
+            if(!card_path.empty()){
+                editing_profile_extras=id;
+                const auto extras=profile_gameplay_extras::read(card_path);
+                displayed_extras=extras;
+                profile_extras_save_failed=false;
+                show(c,Page::ProfileExtras,player_settings_root);
+            }
+        }
+        return;
+    }
+    if(requested==open_session_extras){
+        if(host_extras_entry())show(c,Page::SessionExtras);
+        return;
+    }
     if(requested==9){
         if(visible && page==Page::OnlineSetup){host_details_return=page;prepare_host_endpoint();show(c,Page::Host);}
         return;
@@ -1071,7 +1249,8 @@ void native_frontend_frame(PPCContext& c){
     if(requested==3 && visible && has_options_button()){
         if(editing!=Edit::None)accept_edit(c);
         if(editing!=Edit::None)return;
-        if(page==Page::Direct)show(c,direct_return);
+        if(on_gameplay_extras())leave_gameplay_extras(c);
+        else if(page==Page::Direct)show(c,direct_return);
         else if(page==Page::Rooms)show(c,Page::BrowserTools);
         else if(page==Page::BrowserTools){room_filter.hide_full=!room_filter.hide_full;reset_room_view();invalidate_labels();}
         else if(page==Page::OnlineSetup)show(c,Page::Home);else if(page==Page::SessionOptions){bots_return=Page::Closed;close(c,0);resume(c);}else if(page==Page::Bots && bots_return==Page::SessionOptions)show(c,Page::SessionOptions);else if(page==Page::Connection && host())show(c,Page::SessionOptions);else if(page==Page::Options)show(c,options_return);else{options_return=page;show(c,Page::Options);}
@@ -1116,13 +1295,31 @@ void native_frontend_frame(PPCContext& c){
             if(focus==4)hotkey=3;else setup_event(c,gui,setup_id(),22);
         }else if(pressed&ssne::PAD_B)action=98;
     }else if(visible && gui && editing==Edit::None && !wait_release){
+        const unsigned count=host_extras_entry()?6:has_options_button()?5:4;
+        const auto control=[&](unsigned row){return item(c,row==4?options_button:row==5?session_extras_button:first+row);};
+        const auto can_focus=[&](unsigned row){
+            if(row>=count)return false;
+            if(row>=4)return true;
+            return !labels[row+1].empty() && (page!=Page::Connecting || row==3) &&
+                   (page!=Page::Options || !active() || (row!=0 && host())) &&
+                   (page!=Page::SessionOptions || (active() && host()));
+        };
         if(pressed&(ssne::PAD_UP|ssne::PAD_DOWN)){
             const int direction=pressed&ssne::PAD_UP?-1:1;
-            const unsigned count=has_options_button()?5:4;
-            for(unsigned i=0;i<count;++i){focus=unsigned(int(focus)+direction+int(count))%count;const auto node=item(c,focus==4?options_button:first+focus);if(node && (focus==4 || (!labels[focus+1].empty() && (page!=Page::Connecting || focus==3) && (page!=Page::Options || !active() || (focus!=0 && host())) && (page!=Page::SessionOptions || (active() && host()))))){if(focus==4){call(c,0x800F6B6C,gui);call(c,0x800F6A94,gui,node);}else call(c,0x800FA5BC,node);break;}}
+            for(unsigned i=0;i<count;++i){
+                focus=unsigned(int(focus)+direction+int(count))%count;
+                if(const auto node=control(focus);node && can_focus(focus)){
+                    if(focus>=4){call(c,0x800F6B6C,gui);call(c,0x800F6A94,gui,node);}
+                    else call(c,0x800FA5BC,node);
+                    break;
+                }
+            }
         }else if(pressed&(ssne::PAD_A|ssne::PAD_START)){
-            if(focus==4)hotkey=3;
-            const auto node=item(c,focus==4?options_button:first+focus);if(node && (focus==4 || (!labels[focus+1].empty() && (page!=Page::Connecting || focus==3) && (page!=Page::Options || !active() || (focus!=0 && host())) && (page!=Page::SessionOptions || (active() && host())))))if(focus!=4)call(c,0x800FB130,node,22);
+            if(const auto node=control(focus);node && can_focus(focus)){
+                if(focus==4)hotkey=3;
+                else if(focus==5)hotkey=open_session_extras;
+                else call(c,0x800FB130,node,22);
+            }
         }else if(pressed&ssne::PAD_B)action=98; // Route Back through the page transition, not just widget hiding.
     }
     if(editing!=Edit::None){
@@ -1132,8 +1329,37 @@ void native_frontend_frame(PPCContext& c){
         else if(pressed&(ssne::PAD_UP|ssne::PAD_DOWN)){replace_all=false;if(cursor>=edit_buffer.size())edit_buffer+='0';auto& ch=edit_buffer[cursor];const std::string alphabet=editing==Edit::Invitation?"0123456789ABCDEFGHJKMNPQRSTVWXYZ-":editing==Edit::Address?"0123456789.-:abcdefghijklmnopqrstuvwxyz":name_field(editing)?" abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-":"0123456789";const auto at=alphabet.find(ch);ch=alphabet[(unsigned(at==std::string::npos?0:at)+(pressed&ssne::PAD_UP?1:alphabet.size()-1))%alphabet.size()];}
     }
     const auto chosen=std::exchange(action,99u);const auto selected_room=std::exchange(pending_room,std::nullopt);
-    if(chosen==97){if(services.stop)services.stop();}else if(chosen==98){if(page==Page::InviteHost)show(c,Page::Host);else if(page==Page::InviteJoin)show(c,Page::Join);else if(page==Page::Host)show(c,host_details_return);else if(page==Page::Direct)show(c,direct_return);else if(page==Page::Error)show(c,connection_origin());else if(page==Page::InviteStatus)back_from_invitation_status(c);else if(page==Page::SessionOptions){bots_return=Page::Closed;close(c,0);resume(c);}else if(page==Page::Bots && bots_return==Page::SessionOptions)show(c,Page::SessionOptions);else if(page==Page::Options)show(c,options_return);else if(page==Page::Connecting)cancel_connection(c);else if(page==Page::Rooms)show(c,rooms_return);else if(page==Page::BrowserTools)show(c,Page::Rooms);else if(page!=Page::Home && !active())show(c,Page::Home);else if(active()){close(c,0);resume(c);}else if(gui)close(c,0x3d);}
+    if(chosen==97){if(services.stop)services.stop();}else if(chosen==98){if(on_gameplay_extras())leave_gameplay_extras(c);else if(page==Page::InviteHost)show(c,Page::Host);else if(page==Page::InviteJoin)show(c,Page::Join);else if(page==Page::Host)show(c,host_details_return);else if(page==Page::Direct)show(c,direct_return);else if(page==Page::Error)show(c,connection_origin());else if(page==Page::InviteStatus)back_from_invitation_status(c);else if(page==Page::SessionOptions){bots_return=Page::Closed;close(c,0);resume(c);}else if(page==Page::Bots && bots_return==Page::SessionOptions)show(c,Page::SessionOptions);else if(page==Page::Options)show(c,options_return);else if(page==Page::Connecting)cancel_connection(c);else if(page==Page::Rooms)show(c,rooms_return);else if(page==Page::BrowserTools)show(c,Page::Rooms);else if(page!=Page::Home && !active())show(c,Page::Home);else if(active()){close(c,0);resume(c);}else if(gui)close(c,0x3d);}
     else if(chosen<4)switch(page){
+    case Page::ProfileExtras:
+    case Page::ProfileCombat:
+        if(!active()){
+            auto updated=displayed_extras;
+            if(page==Page::ProfileExtras){
+                if(chosen==3){show(c,Page::ProfileCombat);break;}
+                if(chosen==0)updated.hand_grenades=!updated.hand_grenades;
+                else if(chosen==1)updated.sprint=!updated.sprint;
+                else updated.mirrored_levels=!updated.mirrored_levels;
+            }else{
+                if(chosen==0)updated.regeneration=!updated.regeneration;
+                else if(chosen==1)updated.enemies=updated.enemies==1?2:updated.enemies==2?3:updated.enemies==3?5:1;
+                else if(chosen==2)updated.capacity=next_ammo_capacity(updated.capacity);
+                else updated.pickups=updated.pickups%5+1;
+            }
+            profile_extras_save_failed=!profile_gameplay_extras::save(profile_extras_path(editing_profile_extras),updated);
+            if(!profile_extras_save_failed)displayed_extras=updated;
+        }
+        break;
+    case Page::SessionExtras:
+        if(active() && host()){
+            if(chosen==0)options.hand_grenades=!options.hand_grenades;
+            else if(chosen==1)options.sprint=!options.sprint;
+            else if(chosen==2)options.mirrored_levels=!options.mirrored_levels;
+            else options.regeneration=!options.regeneration;
+            save_options();
+            if(services.set_rules)services.set_rules(options);
+        }
+        break;
     case Page::SessionOptions:
         if(active() && host()){
             if(chosen==3){bots_return=Page::SessionOptions;show(c,Page::Bots);}
@@ -1208,21 +1434,25 @@ void native_frontend_frame(PPCContext& c){
     if(visible && gui)update(c);
 }
 std::vector<uint8_t> save_native_frontend_state(){
-    checkpoint::Writer w;w.u32(0x4e464533);w.u32(registry.heap);w.u32(registry.memory);w.u32(registry.definitions);w.u32(registry.count);
+    checkpoint::Writer w;w.u32(0x4e464534);w.u32(registry.heap);w.u32(registry.memory);w.u32(registry.definitions);w.u32(registry.count);
     w.u32(uint32_t(storage.size()));for(const auto& [root,v]:storage){w.u32(root);w.u32(v.heap);w.u32(v.memory);w.u32(v.extra);}
-    w.u32(gui);w.u32(unsigned(page));w.flag(in_pause);w.flag(local_mode);w.flag(setup_seen);w.flag(native_lobby_survival());return w.finish();
+    w.u32(gui);w.u32(unsigned(page));w.flag(in_pause);w.flag(local_mode);w.flag(setup_seen);w.flag(native_lobby_survival());w.u32(editing_profile_extras);w.u32(player_settings_profile);return w.finish();
 }
 bool restore_native_frontend_state(const std::vector<uint8_t>& bytes,std::string& why,bool apply){
     try{
         checkpoint::Reader r(bytes,4096);unsigned field=0;auto require=[&](bool v){++field;if(!v)throw std::runtime_error("Invalid native menu checkpoint field "+std::to_string(field));};
         auto pointer=[](uint32_t p,unsigned size){return p>=0x80000000u && p<=ssne::guest_ram_end()-size;};
-        const auto format=r.u32();require(format==0x4e464533);Registry next{r.u32(),r.u32(),r.u32(),r.u32()};const auto count=r.u32();require(count<=16);
+        const auto format=r.u32();require(format==0x4e464533 || format==0x4e464534);Registry next{r.u32(),r.u32(),r.u32(),r.u32()};const auto count=r.u32();require(count<=16);
         require(next.memory?((next.heap<32||pointer(next.heap,4))&&pointer(next.memory,8192)&&pointer(next.definitions,group*4)&&next.count==group):(!next.heap&&!next.definitions&&!next.count));
         if(next.memory){require(mem_read16(next.memory+2)==group);for(unsigned i=0;i<9;++i)require(mem_read32(next.memory+4096+(group+i)*4)==next.memory+i*96);}
-        std::map<uint32_t,Storage> roots;for(unsigned i=0;i<count;++i){const auto root=r.u32();Storage v{r.u32(),r.u32(),format==0x4e464533?r.u32():0};require(!v.extra || pointer(v.extra,8192));require(pointer(root,96)&&(v.heap<32||pointer(v.heap,4))&&pointer(v.memory,4096)&&roots.emplace(root,v).second);}
-        require(bool(count)==bool(next.memory));const auto root=r.u32(),p=r.u32();const bool pause=r.flag(),local=r.flag(),seen=r.flag(),survival=format==0x4e464533?r.flag():false;r.done();
-        require((!root||pointer(root,96))&&p<=unsigned(Page::Direct));require(p==0||roots.contains(root));
-        if(apply){for(const auto& [owner,stored]:storage){(void)stored;online_setup_native::forget(owner);}setup_restore_skin=p==unsigned(Page::OnlineSetup);native_frontend_custom_map_progress({});waiting_for_host_world=false;transfer_lobby_gui=0;transfer_pause_gui=0;transfer_pause_slot=-1;set_native_lobby_survival(survival);++mouse_epoch;result_overlay=false;retry_room.reset();reset_room_view();handoff_release=false;registry=next;storage.swap(roots);gui=root;page=Page(p);bots_return=page==Page::Bots?Page::SessionOptions:Page::Closed;options_return=active()?Page::Connection:Page::Home;in_pause=pause;local_mode=local;setup_seen=seen;visible=page!=Page::Closed;editing=Edit::None;input=0;hotkey=0;action=99;wait_release=true;invalidate_labels();std::lock_guard lock(text_mutex);text_events.clear();}
+        std::map<uint32_t,Storage> roots;for(unsigned i=0;i<count;++i){const auto root=r.u32();Storage v{r.u32(),r.u32(),r.u32()};require(!v.extra || pointer(v.extra,8192));require(pointer(root,96)&&(v.heap<32||pointer(v.heap,4))&&pointer(v.memory,4096)&&roots.emplace(root,v).second);}
+        require(bool(count)==bool(next.memory));const auto root=r.u32(),p=r.u32();const bool pause=r.flag(),local=r.flag(),seen=r.flag(),survival=r.flag();
+        const auto extras_id=format==0x4e464534?r.u32():profile_gameplay_extras::no_profile;
+        const auto settings_id=format==0x4e464534?r.u32():profile_gameplay_extras::no_profile;r.done();
+        const auto max_page=format==0x4e464534?Page::ProfileCombat:Page::Direct;
+        require((!root||pointer(root,96))&&p<=unsigned(max_page));require(p==0||roots.contains(root));
+        require((p!=unsigned(Page::ProfileExtras) && p!=unsigned(Page::ProfileCombat))||extras_id!=profile_gameplay_extras::no_profile);
+        if(apply){for(const auto& [owner,stored]:storage){(void)stored;online_setup_native::forget(owner);}setup_restore_skin=p==unsigned(Page::OnlineSetup);native_frontend_custom_map_progress({});waiting_for_host_world=false;transfer_lobby_gui=0;transfer_pause_gui=0;transfer_pause_slot=-1;set_native_lobby_survival(survival);++mouse_epoch;result_overlay=false;retry_room.reset();reset_room_view();handoff_release=false;registry=next;storage.swap(roots);gui=root;page=Page(p);editing_profile_extras=extras_id;player_settings_profile=settings_id;profile_extras_save_failed=false;const auto extras=profile_gameplay_extras::read(profile_extras_path(extras_id));displayed_extras=extras;bots_return=page==Page::Bots?Page::SessionOptions:Page::Closed;options_return=active()?Page::Connection:Page::Home;in_pause=pause;local_mode=local;setup_seen=seen;visible=page!=Page::Closed;editing=Edit::None;input=0;hotkey=0;action=99;wait_release=true;invalidate_labels();std::lock_guard lock(text_mutex);text_events.clear();}
         return true;
     }catch(const std::exception& e){why=e.what();return false;}
 }

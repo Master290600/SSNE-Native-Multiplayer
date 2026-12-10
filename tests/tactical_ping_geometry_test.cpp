@@ -15,6 +15,39 @@ void basics(){
     check(port::ping_detail::crosshair_angle(c,{0,0,-10})==0,"Crosshair center angle changed");
     check(port::ping_detail::crosshair_angle(c,{0,0,10})>.075f,"Behind-camera entity entered targeting cone");
 }
+void wide_angle(){
+    auto c=camera();
+    for(float aspect:{1.4286f,1.9048f,2.5f}){
+        for(float fov:{45.f,63.f,90.f,110.f}){
+            const auto t=aspect*std::tan(fov*.00872664626f);
+            const auto original=ssne::WideAngleProjection::make(t,0.f);
+            check(original.forward(.2f,.4f)==std::array<float,2>{.2f,.4f},"Off must be identity");
+            for(float strength:{.25f,.5f,1.f}){
+                const auto lens=ssne::WideAngleProjection::make(t,strength);
+                near(lens.forward(-1.f,.4f)[0],-1.f);
+                near(lens.forward(1.f,.4f)[0],1.f);
+                check(lens.forward(.01f,0.f)[0]>.01f,"No central magnification");
+                for(int xi=-25;xi<=25;++xi)for(int yi=-10;yi<=10;++yi){
+                    const float x=xi/25.f,y=yi/10.f;
+                    const auto src=lens.inverse(x,y);
+                    const auto dst=lens.forward(src[0],src[1]);
+                    near(dst[0],x);
+                    near(dst[1],y);
+                    check(std::abs(src[0])<1.00001f && std::abs(src[1])<1.00001f,
+                          "Wide-angle pass samples outside the original viewport");
+                }
+                const auto mapped=lens.forward(.4f,-.2f);
+                const auto marker=port::ping_detail::project(c,{4,2,-10},.045f,lens);
+                check(marker && marker->onscreen,"Off-axis marker missing");
+                near(marker->u,.5f+.5f*mapped[0]);
+                near(marker->v,.5f+.5f*mapped[1]);
+                const auto center=port::ping_detail::project(c,{0,0,-10},.045f,lens);
+                near(center->u,.5f);
+                near(center->v,.5f);
+            }
+        }
+    }
+}
 void moved_and_rotated(){
     auto c=camera();c.view={0,0,-1,30,0,1,0,-2,1,0,0,-10};
     const auto ray=port::ping_detail::camera_ray(c);check(bool(ray),"Rotated camera inverse missing");
@@ -64,4 +97,4 @@ void utf8_caption_elision(){
     check(port::ping_detail::elide_utf8("abcdef",20,measure).empty(),"Ellipsis overflowed a tiny image");
 }
 }
-int main(){try{basics();moved_and_rotated();edges_and_bad_values();caption_declutter();utf8_caption_elision();std::cout<<"Tactical ping: camera inverse, crosshair, FOV, image projection, offscreen direction, caption declutter, UTF8 names and invalid data passed.\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
+int main(){try{basics();wide_angle();moved_and_rotated();edges_and_bad_values();caption_declutter();utf8_caption_elision();std::cout<<"Tactical ping: camera inverse, crosshair, FOV, image projection, offscreen direction, caption declutter, UTF8 names and invalid data passed.\n";return 0;}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

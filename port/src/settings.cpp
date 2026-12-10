@@ -33,6 +33,8 @@ const ActionInfo kActions[ACT_COUNT] = {
     {"weapon5", "Weapon 5  (rocket / grenade launcher)"}, {"weapon6", "Weapon 6  (Sirian power gun / flamethrower)"},
     {"weapon7", "Weapon 7  (sniper rifle)"}, {"weapon8", "Weapon 8  (cannon)"},
     {"weapon9", "Weapon 9  (Serious Bomb)"},
+    {"hand_grenade", "Throw hand grenade"},
+    {"sprint", "Sprint"},
 };
 const ActionInfo kMultiplayerActions[MP_COUNT] = {
     {"chat", "Open multiplayer chat"}, {"ping", "Mark target or location"},
@@ -181,10 +183,12 @@ Settings::Settings() {
 void Settings::reset_graphics() {
     crosshair_enabled=false;crosshair_native_color=true;crosshair_file.clear();crosshair_size=32;crosshair_opacity=100;
     hitmarker_enabled = true;
+    damage_numbers = kill_feed = false;
     hitmarker_size = 100;
     hitmarker_opacity = 100;
     hitmarker_hit_rgb = kDefaultHitRgb;
     hitmarker_kill_rgb = kDefaultKillRgb;
+    wide_angle_comfort = 0;
     renderer = "gpu"; scale = 0; aspect = 1; antialiasing = "off"; anisotropy = 1; fps_limit = 0; fov = 63; vsync = false; sync_display = true; gx_thread = true; gpu_vertex = true; hud_edges = true; side_fill = true; fullscreen = false; top_bar = 2; shader_notice = true;
     hd_textures = hd_weapon_models = hd_hands = true;
 }
@@ -229,6 +233,8 @@ void Settings::reset_keyboard() {
     kb[ACT_DPAD_LEFT][0] = k(SDL_SCANCODE_KP_4);
     kb[ACT_DPAD_RIGHT][0] = k(SDL_SCANCODE_KP_6);
     for (int i = 0; i < 9; i++) kb[ACT_WEAPON1 + i][0] = k(SDL_Scancode(SDL_SCANCODE_1 + i));
+    kb[ACT_HAND_GRENADE][0] = k(SDL_SCANCODE_G);
+    kb[ACT_SPRINT][0] = k(SDL_SCANCODE_LSHIFT);
     mouse_look = true; mouse_aim = true; mouse_sens = 1.0f; mouse_invert_y = false;
     sanitize_multiplayer_bindings(*this);
 }
@@ -236,7 +242,7 @@ void Settings::reset_keyboard() {
 void Settings::reset_multiplayer() {
     for(auto& slots:multiplayer)for(auto& binding:slots)binding={};
     multiplayer[MP_CHAT][0]=Bind::key(SDL_SCANCODE_T);
-    multiplayer[MP_PING][0]=Bind::key(SDL_SCANCODE_G);multiplayer[MP_PING][1]=Bind::mouse(SDL_BUTTON_MIDDLE);
+    multiplayer[MP_PING][1]=Bind::mouse(SDL_BUTTON_MIDDLE);
     multiplayer[MP_ROSTER][0]=Bind::key(SDL_SCANCODE_H);
     sanitize_multiplayer_bindings(*this);
 }
@@ -384,6 +390,7 @@ bool load_settings(Settings& s, const std::string& path) {
     get("anisotropy", s.anisotropy);
     get("fps_limit", s.fps_limit);
     get("fov", s.fov);
+    get("wide_angle_comfort", s.wide_angle_comfort);
     get("vsync", s.vsync);
     get("hd_textures", s.hd_textures);
     get("hd_weapon_models", s.hd_weapon_models);
@@ -396,6 +403,8 @@ bool load_settings(Settings& s, const std::string& path) {
     get("crosshair_enabled",s.crosshair_enabled);
     get("crosshair_native_color",s.crosshair_native_color);
     get("hitmarker_enabled",s.hitmarker_enabled);
+    get("damage_numbers",s.damage_numbers);
+    get("kill_feed",s.kill_feed);
     auto read_rgb = [&](const char* key, uint32_t& color) {
         const auto it = kv.find(key);
         if (it == kv.end() || it->second.size() != 6) return;
@@ -589,6 +598,7 @@ bool load_settings(Settings& s, const std::string& path) {
         s.anisotropy = a;
     }
     s.fov = std::clamp(s.fov, 45, 110);
+    s.wide_angle_comfort = std::clamp(s.wide_angle_comfort, 0, 100);
     if (s.fps_limit != 0) s.fps_limit = std::clamp(s.fps_limit, kMinFpsLimit, 1000);
     s.volume = std::clamp(s.volume, 0, 200);
     s.mouse_sens = std::clamp(s.mouse_sens, 0.1f, 10.f);
@@ -602,6 +612,25 @@ bool load_settings(Settings& s, const std::string& path) {
     s.cheat_speed = std::clamp(s.cheat_speed, 100, 300);
     s.cheat_jump = std::clamp(s.cheat_jump, 100, 500);
     s.cheat_damage = std::clamp(s.cheat_damage, 100, 1000);
+    // A previous profile may use G for another action. Introduce the new default
+    // without replacing a custom binding. The old factory ping also has middle click.
+    if (!kv.contains("kb.hand_grenade")) {
+        const auto key = Bind::key(SDL_SCANCODE_G);
+        const auto used = [&](int action) {
+            return std::any_of(std::begin(s.kb[action]), std::end(s.kb[action]),
+                               [&](const Bind& binding) { return binding == key; });
+        };
+        bool keep_g = true;
+        for (int action = 0; action < ACT_HAND_GRENADE; ++action)
+            if (used(action)) keep_g = false;
+        for (int action = 0; action < MP_COUNT; ++action) {
+            const auto& bindings = s.multiplayer[action];
+            if (action == MP_PING && bindings[0] == key && bindings[1] == Bind::mouse(SDL_BUTTON_MIDDLE))
+                continue;
+            for (const auto& binding : bindings) if (binding == key) keep_g = false;
+        }
+        if (!keep_g) s.kb[ACT_HAND_GRENADE][0] = {};
+    }
     sanitize_multiplayer_bindings(s);
     return true;
 }
@@ -620,6 +649,7 @@ bool save_settings(const Settings& s, const std::string& path) {
     o << "anisotropy = " << s.anisotropy << "    # anisotropic filtering: 1 (off), 2, 4, 8, 16\n";
     o << "fps_limit = " << s.fps_limit << "    # 60 = original, 40-1000, 0 = unlimited\n";
     o << "fov = " << s.fov << "    # gameplay vertical field of view in degrees, 63 = original\n";
+    o << "wide_angle_comfort = " << s.wide_angle_comfort << "    # 0 = off, 100 = strongest correction\n";
     o << "vsync = " << (s.vsync ? 1 : 0) << "\n";
     o << "hd_textures = " << (s.hd_textures ? 1 : 0) << "\n";
     o << "hd_weapon_models = " << (s.hd_weapon_models ? 1 : 0) << "\n";
@@ -642,6 +672,8 @@ bool save_settings(const Settings& s, const std::string& path) {
     o << "crosshair_size = " << std::clamp(s.crosshair_size,8,256) << "    # 32 = original reticle size; scales with weapon/player view\n";
     o << "crosshair_opacity = " << std::clamp(s.crosshair_opacity,1,100) << "    # 1-100 percent\n";
     o << "hitmarker_enabled = " << (s.hitmarker_enabled ? 1 : 0) << "\n";
+    o << "damage_numbers = " << int(s.damage_numbers) << "\n";
+    o << "kill_feed = " << int(s.kill_feed) << "\n";
     o << "hitmarker_size = " << std::clamp(s.hitmarker_size, Settings::kMinHitmarkerSize, Settings::kMaxHitmarkerSize) << "\n";
     o << "hitmarker_opacity = " << std::clamp(s.hitmarker_opacity, 0, 100) << "\n";
     auto write_rgb = [&](const char* key, uint32_t color) {

@@ -1,3 +1,41 @@
+1.2.8.9 (Windows x64)
+
+
+### Gameplay and controls
+
+- **Combat Rules** in Gameplay Extras: Regeneration restores 2 HP per second up to 50 HP after three seconds without damage. Single-player profiles can choose 2×, 3× or 5× enemies and the same ammo caps and pickup multipliers as co-op. The host controls regeneration in co-op.
+- **Gameplay Extras** lets you configure hand grenades, sprint and mirrored levels in the single-player profile and multiplayer session options.
+- Throw hand grenades with **G** by default. The key can be rebound. Grenade pickups use the regular pickup sound. A dedicated grenade counter uses the original HUD font. Setup adds **300 pickups to 38 campaign maps**.
+- Sprint defaults to **Left Shift** and can be rebound.
+- The weapon wheel supports mouse input. Hold **Q**, hover over a weapon with the ring cursor, then click or release **Q** to equip it. Analog-stick selection remains available.
+- You can now earn medals in the Extended campaign. They appear on the results screen and in level selection.
+
+### Graphics and fixes
+
+- **Wide-angle comfort** under **F12 → Graphics** makes the center of the image appear larger at wide FOV settings while preserving horizontal coverage. It is off by default.
+- Your selected FOV stays stable when entering water, including with wide-angle comfort enabled.
+- Mirrored levels reflect the map and its world objects. The HUD, floating combo scores and first-person weapon view retain their orientation. Muzzle flashes, minigun smoke, the flamethrower stream and the Sirian Gun’s alternate shot line up with the local weapon view. Tactical pings point to their location on the mirrored map.
+- The flamethrower stream moves more consistently at high frame rates and stays connected while strafing.
+- **High-FPS fix for Reeban Tooth Fish.** They now swim at roughly their 60 FPS speed when the frame rate is uncapped. In the Temple of Neptune, their six-meter approach took 0.92 seconds after the fix, down from 4.27 seconds.
+- Heavy Porcine Berserkers move closer to their 60 FPS speeds at high frame rates.
+- Restored the intended colors on the HD Elephant Gunner’s tusks, skin and armor.
+
+### Performance
+
+- OpenGL uploads vertex and index data using mapped buffers. Drivers without support, or cases where mapping fails, use the existing upload path.
+- Reduced CPU time spent validating vertex and normal indices during skinning. In a local 84-enemy co-op test on an RTX 4090, CPU skinning took about **13% less time on the host** and **12% less on the client**.
+
+### Menus and map editor
+
+- **F12 → Graphics → Hit feedback** offers separate toggles for damage numbers in the yellow-and-red HUD font and a kill feed with weapon icons. Both are off by default.
+- The main menu displays an update notice when the launcher reports a newer version. Click it or press **Tab** for details.
+- You can move the **F12** window by dragging its title bar.
+- The map editor can place grenade pickups and save them directly to a locally installed campaign map. Saving creates a backup.
+
+Das Update verwendet das bestehende optionale PAL-HD-Paket. Nach einem Launcher-Update wähle „Update Game“, wenn der Launcher darum bittet. In RecompLauncher führst du Easy Setup erneut aus.
+
+This update uses the existing optional PAL HD pack. Choose Update Game if the standalone launcher asks for it. In RecompLauncher, run Easy Setup again.
+
 1.2.8.8 (Windows x64)
 
 - Fixed HD dual Colts disappearing during shots and corrected the firing animation.

@@ -30,6 +30,7 @@ enum Action : int {
     ACT_DPAD_UP, ACT_DPAD_DOWN, ACT_DPAD_LEFT, ACT_DPAD_RIGHT,
     // Weapon groups 1-9 (not GameCube controls: the runtime picks the weapon, ssne::weapon_select_group)
     ACT_WEAPON1, ACT_WEAPON2, ACT_WEAPON3, ACT_WEAPON4, ACT_WEAPON5, ACT_WEAPON6, ACT_WEAPON7, ACT_WEAPON8, ACT_WEAPON9,
+    ACT_HAND_GRENADE, ACT_SPRINT,
     ACT_COUNT
 };
 constexpr int kFirstButtonAction = ACT_A;  // gamepad bindings exist for ACT_A..ACT_DPAD_RIGHT
@@ -133,13 +134,16 @@ struct Settings {
     uint32_t hitmarker_hit_rgb = kDefaultHitRgb;
     uint32_t hitmarker_kill_rgb = kDefaultKillRgb;
 
+    int wide_angle_comfort = 0;
+    bool damage_numbers = false, kill_feed = false;
+
     Settings();
     void reset_graphics();
     // Graphics presets: 0 low, 1 medium, 2 high, 3 ultra (resolution, anti-aliasing, texture filtering)
     void graphics_preset(int level);
     void reset_audio();
     void reset_keyboard();
-    void reset_multiplayer();             // T chat, G / middle mouse ping, H roster; AFK unbound
+    void reset_multiplayer();             // T chat, middle mouse ping, H roster; AFK unbound
     void reset_gamepad();                // Xbox layout + default stick/trigger/rumble settings
     void pad_preset_xbox();              // A jump (L), X use (A), B back, Y Z, LB/RB weapons (Y/X), RT fire (R)
     void pad_preset_gamecube();          // same buttons as the GameCube controller: A = A, LT jump (L), RT fire (R)

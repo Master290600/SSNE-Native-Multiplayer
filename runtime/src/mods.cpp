@@ -1,3 +1,4 @@
+#include "gc/extra_pickups.h"
 #include "ssne/mods.h"
 #include "ssne/ammo_rules.h"
 #include "ssne/replica_simulation.h"
@@ -84,6 +85,7 @@ const std::vector<ModCatalogEntry> &mod_catalog() {
       {44, false, true, "Sirian Power Gun"},
       {45, false, true, "Serious Cannon"},
       {55, false, true, "Serious Bomb"},
+      {gc::extra_pickups::hand_grenade_spawn, false, true, "Hand Grenade Pickup"},
       {~0u, false, true, "Jeep Minigun", "vehicle weapon"},
       {~0u, false, true, "Jeep Rocket Launcher", "vehicle weapon"},
       {~0u, false, true, "Combine Blade", "vehicle weapon"},
@@ -309,10 +311,12 @@ void camera_hook(PPCContext &c) {
   }
   std::lock_guard<std::recursive_mutex> guard(lock);
   if (local_netplay_port>=0 && (!netplay_world_ready() || camera_port!=local_netplay_port)) return;
-  // The tactical HUD needs only the final local view, not enemy/ESP scans.
+  // The world-space HUD needs only the final local view.
   // Publish a small immutable value before the optional cheat-work early exit.
-  if(local_netplay_port>=0 && netplay_render_local() && !netplay_render_discard()) {
-    ModViewCamera snapshot;snapshot.local_player=local_netplay_port;
+  const bool local_view=local_netplay_port>=0 ? netplay_render_local() && !netplay_render_discard() :
+      camera_port==0 && mem_read32(game_address(0x802DB0E0u))==4;
+  if(local_view) {
+    ModViewCamera snapshot;snapshot.local_player=std::max(0,local_netplay_port);
     bool finite=true;
     for(unsigned i=0;i<12;++i){snapshot.view[i]=u2f(mem_read32(game_address(0x80291A54)+i*4));finite&=std::isfinite(snapshot.view[i]);}
     snapshot.projection_x=u2f(mem_read32(game_address(0x80291BE0)));
@@ -983,12 +987,14 @@ void clear_overrides() {
 } // namespace
 void set_enemy_multiplier(unsigned value) {spawn_multiplier.store(value>=1 && value<=5?value:1,std::memory_order_relaxed);}
 unsigned enemy_multiplier() {return spawn_multiplier.load(std::memory_order_relaxed);}
-bool mod_is_registered_enemy(uint32_t actor) {
+std::optional<unsigned> mod_registered_enemy_type(uint32_t actor) {
   std::lock_guard<std::recursive_mutex> guard(lock);
   const auto entry=enemies.find(actor);
-  return entry!=enemies.end() && entry->second.registered && valid(actor,0xD4) &&
-         mem_read32(actor+0x48)==entry->second.vtable;
+  if(entry==enemies.end() || !entry->second.registered || !valid(actor,0xD4) ||
+     mem_read32(actor+0x48)!=entry->second.vtable) return {};
+  return entry->second.type;
 }
+bool mod_is_registered_enemy(uint32_t actor) {return mod_registered_enemy_type(actor).has_value();}
 void install_mod_hooks() {
   install_native_hitmarker_hooks();
   install_ammo_rule_hooks();
@@ -1136,7 +1142,7 @@ void mod_netplay_player(int port) {
 std::optional<ModViewCamera> mod_view_camera() {
   std::lock_guard<std::recursive_mutex> guard(lock);
   const auto now=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-  if(!local_view_camera || local_netplay_port<0 || local_view_camera->local_player!=local_netplay_port ||
+  if(!local_view_camera || local_view_camera->local_player!=std::max(0,local_netplay_port) ||
      now<local_view_camera->sampled_ms || now-local_view_camera->sampled_ms>250)return {};
   return local_view_camera;
 }
@@ -1269,7 +1275,13 @@ void mod_tick(PPCContext &ctx, unsigned player) {
   for (auto req : pending) {
     bool universal = (req.id & 0xC0000000u) != 0;
     bool universal_enemy = (req.id & 0x80000000u) != 0;
-    unsigned universal_type = req.id & 0x3FFFFFFFu;
+    const unsigned universal_type = req.id & 0x3FFFFFFFu;
+    const bool hand_grenade = universal && !universal_enemy &&
+        universal_type == gc::extra_pickups::hand_grenade_spawn;
+    if (hand_grenade && mem_read32(0x80000000u) != 0x47334250u) {
+      state.status = "This extra pickup requires the PAL GameCube build.";
+      continue;
+    }
     auto it = std::find_if(recipes.begin(), recipes.end(),
                            [&](auto &r) { return r.id == req.id; });
     if (!universal &&
@@ -1296,7 +1308,7 @@ void mod_tick(PPCContext &ctx, unsigned player) {
     else {
       r.level = mem_read32(game_address(0x802DA5B8));
       r.enemy = universal_enemy;
-      r.type = universal_type;
+      r.type = hand_grenade ? gc::extra_pickups::type : universal_type;
       for (unsigned i = 0; i < 12; i++)
         r.matrix[i] = f2u(i == 0 || i == 5 || i == 10 ? 1.f : 0.f);
       if (!valid(r.level)) {
@@ -1334,7 +1346,11 @@ void mod_tick(PPCContext &ctx, unsigned player) {
       unsigned mat = call.r[1] + 0x80;
       std::optional<NativePickupConfig> pickup_config;
       if (universal && !r.enemy) {
-        pickup_config.emplace(call,r.type);
+        if (hand_grenade)
+          pickup_config.emplace(call, r.type, gc::extra_pickups::grenade_model,
+                                gc::extra_pickups::grenade_marker);
+        else
+          pickup_config.emplace(call, r.type);
         r.proto=pickup_config->address();
         if(!r.proto){state.status="Pickup configuration allocation failed.";break;}
       } else if (universal) {

@@ -1,5 +1,6 @@
 #pragma once
 #include "ssne/mods.h"
+#include "ssne/wide_angle_projection.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -38,7 +39,8 @@ inline std::optional<Ray> camera_ray(const ssne::ModViewCamera& camera){
     return ray;
 }
 struct Projection {float u=.5f,v=.5f,distance=0,direction_x=0,direction_y=-1;bool onscreen=false;};
-inline std::optional<Projection> project(const ssne::ModViewCamera& camera,const Point& point,float margin=.045f){
+inline std::optional<Projection> project(const ssne::ModViewCamera& camera,const Point& point,float margin=.045f,
+                                         ssne::WideAngleProjection wide_angle={}){
     if(!finite_point(point) || !std::isfinite(camera.projection_x) || !std::isfinite(camera.projection_y) || camera.projection_x<=0 || camera.projection_y<=0)return {};
     const auto p=camera_point(camera,point);const float distance=std::hypot(p[0],p[1],p[2]);
     if(!std::isfinite(distance) || distance<.1f)return {};
@@ -47,6 +49,9 @@ inline std::optional<Projection> project(const ssne::ModViewCamera& camera,const
     float dx=camera.projection_x*p[0]/depth,dy=-camera.projection_y*p[1]/depth;
     if(!std::isfinite(dx) || !std::isfinite(dy))return {};
     if(p[2]<-.05f){
+        const auto mapped=wide_angle.forward(dx,dy);
+        dx=mapped[0];
+        dy=mapped[1];
         out.u=.5f+.5f*dx;out.v=.5f+.5f*dy;
         out.onscreen=out.u>=margin && out.u<=1-margin && out.v>=margin && out.v<=1-margin;
     }

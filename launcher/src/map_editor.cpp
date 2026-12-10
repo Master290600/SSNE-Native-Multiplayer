@@ -140,6 +140,7 @@ void MapEditor::open_level() {
   logic_revision_ = std::numeric_limits<uint64_t>::max();
   level_ = levels_[level_index_];
   project_ = {};
+  campaign_open_ = true;
   std::snprintf(name_, sizeof(name_), "%s_edit", level_.c_str());
   select(0);
   load_scene();
@@ -147,7 +148,7 @@ void MapEditor::open_level() {
   help_matrix_valid_=help_camera_valid_=false;help_logic_revision_=UINT64_MAX;
   lesson_event(mapedit::HelpEvent::Loaded);
   message_ =
-      "Original opened read-only. Save a project to create your own map copy.";
+      "Installed level opened. Save in campaign writes to this level.";
 }
 void MapEditor::open_project() {
   if (projects_.empty())
@@ -161,6 +162,7 @@ void MapEditor::open_project() {
   reset_link_edit();
   logic_revision_ = std::numeric_limits<uint64_t>::max();
   project_ = std::move(project);
+  campaign_open_ = false;
   level_ = project_.level;
   std::snprintf(name_, sizeof(name_), "%s", project_.title.c_str());
   select(0);
@@ -186,6 +188,15 @@ void MapEditor::save() {
   message_ = "Saved " + project_.title + ". Map copy: MapProjects/" +
              project_.folder.filename().string() + "/game_data/files/Levels/" +
              level_ + ".ssw";
+}
+void MapEditor::save_in_campaign() {
+  const auto install = fs::u8path(base_);
+  const platform::ExclusiveFileLock lock(install / ".recomplauncher.lock");
+  if (!lock)
+    throw std::runtime_error("Close the game or setup before saving in campaign.");
+  doc_.save_campaign(fs::u8path(data_), install, level_);
+  lesson_event(mapedit::HelpEvent::Save);
+  message_ = "Saved in campaign: game_data/files/Levels/" + level_ + ".ssw";
 }
 void MapEditor::test(bool survival, bool logic) {
   save();
@@ -467,6 +478,7 @@ bool MapEditor::draw() {
       scene_error_.clear();
       drag3d_ = false;
       project_ = {};
+      campaign_open_ = false;
       level_.clear();
       selected_ = -1;
       close_requested_ = true;
@@ -514,6 +526,12 @@ bool MapEditor::draw() {
   ImGui::SameLine();
   if (button("Save project", "save", loaded() && !test_future_.valid()))
     attempt([&] { save(); });
+  if (campaign_open_) {
+    ImGui::SameLine();
+    if (button("Save in campaign", "save_campaign", loaded() && !test_future_.valid() &&
+                                                  !drag3d_ && !dragging_ && !transform_drag_.active))
+      attempt([&] { save_in_campaign(); });
+  }
   ImGui::SameLine();
   if (button("Test in game", "test",
              loaded() && !test_future_.valid() &&

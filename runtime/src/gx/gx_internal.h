@@ -1,7 +1,9 @@
 // Internal GX state shared by the command processor, vertex pipeline, texture unit and rasterizer.
 // Register layouts follow the hardware (YAGCD / libogc / Dolphin naming).
 #pragma once
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -157,6 +159,13 @@ DrawCfg build_cfg();
 void build_cfg(DrawCfg& c);  // the same, in place (c is cleared first, padding included)
 
 float widescreen_hud_left(float mn, float mx, float k, bool sides);  // widescreen HUD placement (gx_raster.cpp)
+inline void reflect_world_scissor(float center,int& first,int& last) {
+    if(last<first || (first==0 && last==EFB_W-1))return;
+    const int twice_center=int(std::lround(2.f*center));
+    const int reflected_first=twice_center-last-1;
+    last=std::min(EFB_W-1,twice_center-first-1);
+    first=std::max(0,reflected_first);
+}
 bool hud_edges();       // HUD pieces at the widescreen edges (ssne::set_hud_edges)
 
 // ---- GPU renderer (gx_gpu_record.cpp): when enabled, draws and EFB copies are recorded for the GPU

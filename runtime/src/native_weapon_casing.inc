@@ -11,6 +11,8 @@ inline constexpr std::array<unsigned,3> casing_weapons{1,2,4};
 inline constexpr std::array<uint32_t,3> casing_weapon_tables{0x801FB280u,0x801FC858u,0x801FB598u};
 struct CasingCapture {unsigned helper=0,slot=0;uint32_t instance=0,node=0;};
 thread_local CasingCapture* active_casing_capture=nullptr;
+// The native pool has 32 reusable nodes. Store each node's latest ejector.
+std::map<uint32_t,std::pair<uint32_t,uint32_t>> casing_owners;
 
 bool casing_event_valid(const NativeWeaponCasing& e,std::string& error){
     if(!e.sequence || e.sequence>uint64_t(INT64_MAX) || e.slot>=8 ||
@@ -38,7 +40,7 @@ bool casing_lists_valid(const PPCContext& c,std::string& error){
 }
 void casing_allocator_hook(PPCContext& c){
     auto* capture=active_casing_capture;
-    const bool accepted=capture && authoritative && !presenting && c.r[3]==0 && c.lr==casing_allocator_returns[capture->helper];
+    const bool accepted=capture && c.r[3]==0 && c.lr==casing_allocator_returns[capture->helper];
     ssne_call_original(c,0x8006938Cu,original_casing_allocator);
     // A exhausted original pool returns zero; never infer creation from the
     // unchanged active-list head, which would duplicate an earlier shell.
@@ -46,16 +48,22 @@ void casing_allocator_hook(PPCContext& c){
 }
 template<unsigned Index>void casing_helper_hook(PPCContext& c){
     const auto instance=c.r[3];CasingCapture capture;capture.helper=Index;capture.instance=instance;
-    bool accept=authoritative && !presenting && context_ok(c) && readable(instance,0x228) &&
+    bool accept=!presenting && context_ok(c) && readable(instance,0x228) &&
         mem_read32(instance+0xC)==casing_weapon_tables[Index] && mem_read32(instance)!=0;
     if(accept){const auto actor=mem_read32(instance+0x1D4);accept=readable(actor,0x790) && mem_read32(actor+0x48)==0x802121E8u;
-        if(accept){capture.slot=mem_read32(actor+0x17C);accept=capture.slot<native_party_capacity() && mem_read32(native_party_registry()+capture.slot*4)==actor &&
-            (mem_read32(actor+0x4BC+casing_weapons[Index]*24)==instance || mem_read32(actor+0x4C0+casing_weapons[Index]*24)==instance);}}
+        if(accept){capture.slot=mem_read32(actor+0x17C);
+            accept=mem_read32(actor+0x4BC+casing_weapons[Index]*24)==instance ||
+                   mem_read32(actor+0x4C0+casing_weapons[Index]*24)==instance;}}
     struct Restore {CasingCapture* previous;~Restore(){active_casing_capture=previous;}} restore{active_casing_capture};
     active_casing_capture=accept?&capture:nullptr;
     ssne_call_original(c,casing_helpers[Index],original_casing_helpers[Index]);
     uint32_t proxy=0,matrix=0;
     if(!accept || !capture.node || !casing_proxy(capture.node,proxy,matrix))return;
+    const auto actor=mem_read32(instance+0x1D4);
+    if(casing_owners.size()>=32 && !casing_owners.contains(proxy))casing_owners.clear();
+    casing_owners[proxy]={capture.node,actor};
+    if(!authoritative || capture.slot>=native_party_capacity() ||
+       mem_read32(native_party_registry()+capture.slot*4)!=actor)return;
     NativeWeaponCasing event;event.sequence=1;event.slot=capture.slot;event.weapon=casing_weapons[Index];event.mask=mem_read32(proxy+0x30);
     for(unsigned i=0;i<12;++i)event.values[i]=u2f(mem_read32(matrix+i*4));
     for(unsigned i=0;i<7;++i)event.values[12+i]=u2f(mem_read32(capture.node+4+i*4));
@@ -95,6 +103,8 @@ bool update_native_casings(PPCContext& context,float seconds,std::string& error)
         for(unsigned i=0;i<12;++i)mem_write32(matrix+i*4,f2u(event.values[i]));
         for(unsigned i=0;i<7;++i)mem_write32(node+4+i*4,f2u(event.values[12+i]));
         mem_write32(proxy+0x30,event.mask);
+        if(casing_owners.size()>=32 && !casing_owners.contains(proxy))casing_owners.clear();
+        casing_owners[proxy]={node,mem_read32(native_party_registry()+4*event.slot)};
         {std::lock_guard lock(effect_mutex);replica_casings.pop_front();}
         if(getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_COOP_TRACE_LIFETIMES"))log_message("[coop-weapon-casing-client] sequence="+std::to_string(event.sequence)+" slot="+std::to_string(event.slot)+" weapon="+std::to_string(event.weapon)+" node="+std::to_string(node)+" damage_calls="+std::to_string(presentation_damage_calls));
     }

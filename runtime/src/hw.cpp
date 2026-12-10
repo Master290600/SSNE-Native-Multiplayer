@@ -418,6 +418,13 @@ bool disc_open(const std::string& data_dir, std::vector<uint8_t>& fst, std::stri
     const auto* strtab = reinterpret_cast<const char*>(fst.data() + names_start);
     const size_t names_size = fst.size() - names_start;
     std::vector<std::pair<uint32_t, fs::path>> dirs{{count, root / "files"}};
+    const auto levels_dir = root / "files/Levels";
+    struct EditedLevel {
+        uint8_t* entry;
+        fs::path file;
+        uint32_t size;
+    };
+    std::vector<EditedLevel> edited_levels;
     uint8_t* model_entry = nullptr;
     uint64_t disc_end = uint64_t(fst_off) + fst.size();
     for (uint32_t i = 1; i < count && (i + 1) * 12 <= fst.size(); i++) {
@@ -432,31 +439,65 @@ bool disc_open(const std::string& data_dir, std::vector<uint8_t>& fst, std::stri
         fs::path p = dirs.back().second / fs::u8path(name);
         if (e[0]) dirs.push_back({gc::be32(e + 8), p});
         else {
-            const uint32_t offset = gc::be32(e + 4);
-            if (g_model_patch_spec) {
-                disc_end = std::max(disc_end, uint64_t(offset) + gc::be32(e + 8));
-                if (dirs.size() == 1 && !strcmp(name, "Data.ssg")) model_entry = e;
+            const uint32_t offset = gc::be32(e + 4), original_size = gc::be32(e + 8);
+            disc_end = std::max(disc_end, uint64_t(offset) + original_size);
+            if (g_model_patch_spec && dirs.size() == 1 && !strcmp(name, "Data.ssg")) model_entry = e;
+            if (dirs.size() == 2 && dirs.back().second == levels_dir &&
+                p.parent_path() == levels_dir && p.extension() == ".ssw") {
+                std::error_code ec;
+                auto file = gc::native_path(p);
+                const auto size = fs::file_size(file, ec);
+                if (!ec && size != original_size) {
+                    // The editor saves at the original path. Give its new length
+                    // a separate virtual extent without rewriting the disc table.
+                    std::ifstream in(file, std::ios::binary);
+                    char magic[8];
+                    if (size < 64 || size > 128u*1024*1024 ||
+                        !in.read(magic, sizeof(magic)) || std::memcmp(magic, "CLIMAX-\0", sizeof(magic))) {
+                        error = "Invalid edited original level: " + p.filename().string();
+                        return false;
+                    }
+                    edited_levels.push_back({e, std::move(file), uint32_t(size)});
+                    continue;
+                }
             }
             add(offset, p);
         }
     }
+    for (const auto& extent : g_extents) disc_end = std::max(disc_end, extent.offset + extent.size);
+    const auto aligned_append_offset = [](uint64_t end) { return (end + 32767) & ~uint64_t(32767); };
+    for (auto& level : edited_levels) {
+        const auto offset = aligned_append_offset(disc_end);
+        if (offset > UINT32_MAX || level.size > UINT32_MAX - offset) {
+            error = "Edited levels exceed the supported virtual disc size";
+            return false;
+        }
+        const auto old_size = gc::be32(level.entry + 8);
+        gc::put_be32(level.entry + 4, uint32_t(offset));
+        gc::put_be32(level.entry + 8, level.size);
+        log_message("[original-level] mounted " + level.file.filename().string() +
+            " original_bytes=" + std::to_string(old_size) + " edited_bytes=" + std::to_string(level.size));
+        g_extents.push_back({offset, level.size, std::move(level.file), {}});
+        disc_end = offset + level.size;
+    }
     if (g_model_patch_spec) {
         auto model = hd_model::load(root / "files/Data.ssg", g_model_patch, *g_model_patch_spec);
-        for (const auto& extent : g_extents) disc_end = std::max(disc_end, extent.offset + extent.size);
-        const uint64_t offset = (disc_end + 32767) & ~uint64_t(32767);
+        const uint64_t offset = aligned_append_offset(disc_end);
         if (model_entry && !model.empty() && offset <= UINT32_MAX && model.size() <= UINT32_MAX - offset) {
             const auto size = uint32_t(model.size());
             gc::put_be32(model_entry + 4, uint32_t(offset));
             gc::put_be32(model_entry + 8, size);
             g_extents.push_back({offset, size, {}, std::make_shared<const std::vector<uint8_t>>(std::move(model))});
-            g_extents.push_back({fst_off, uint32_t(fst.size()), {}, std::make_shared<const std::vector<uint8_t>>(fst)});
             g_hd_models_mounted = true;
             log_message(std::string("[hd-models] Mounted verified Arsenal archive mode=") + g_model_patch_spec->label);
         } else {
             log_message("[hd-models] Model archive incompatible or incomplete; original models selected");
         }
     }
-    if (!g_hd_models_mounted) add(fst_off, root / "sys/fst.bin");
+    if (g_hd_models_mounted || !edited_levels.empty())
+        g_extents.push_back({fst_off, uint32_t(fst.size()), {}, std::make_shared<const std::vector<uint8_t>>(fst)});
+    else
+        add(fst_off, root / "sys/fst.bin");
     std::sort(g_extents.begin(), g_extents.end(), [](auto& a, auto& b) { return a.offset < b.offset; });
     fprintf(stdout, "[ssne] disc: %zu extents mapped from %s\n", g_extents.size(), data_dir.c_str());
     return true;

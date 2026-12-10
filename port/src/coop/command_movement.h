@@ -94,8 +94,9 @@ private:
         const bool default_parameters=tuning.default_ground_acceleration>0.f;
         const float slide_acceleration=default_parameters?tuning.default_ground_acceleration:tuning.ground_acceleration;
         const float slide_decay=default_parameters?tuning.default_ground_decay:tuning.ground_decay;
-        const float acceleration=sliding?float(double(slide_acceleration)*.5f):
-            walking?tuning.ground_acceleration:tuning.air_acceleration;
+        const float sprint=command.sprint?ssne::sprint_multiplier:1.f;
+        const float acceleration=sliding?float(double(slide_acceleration)*.5f)*sprint:
+            walking?tuning.ground_acceleration*(tuning.skating?1.f:sprint):tuning.air_acceleration;
         const float decay=sliding?float(double(slide_decay)*.5f):
             walking?tuning.ground_decay:tuning.air_decay;
         for(const auto [axis,input]:{std::pair{0u,x},std::pair{2u,z}}){

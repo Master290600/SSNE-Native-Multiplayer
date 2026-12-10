@@ -7,6 +7,7 @@ namespace ssne {
 struct GxDecodeContext {
     bool discard=false,local=false,ui=false,gui_camera=false,frontend=false;
     uint8_t rocket_ammo_mode=0;
+    bool mirror_world=false;
     bool operator==(const GxDecodeContext&)const=default;
 };
 // Private diagnostic metadata. It is excluded from the five classification
@@ -34,6 +35,7 @@ bool gx_scoped_context_enabled();
 // Guest thread only. Reads the direct legacy HLE state, never the decoder TLS.
 GxDecodeContext capture_gx_decode_context();
 uint8_t gx_rocket_ammo_mode();
+bool gx_mirror_world();
 // PAL CameraRender callsites invoke this after their current-view SDA store.
 // No-op outside the verified authoritative native render transaction.
 void gx_mark_native_view_context(uint32_t return_address);

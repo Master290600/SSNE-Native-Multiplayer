@@ -31,12 +31,14 @@ constexpr uint32_t refresh_address=0x800fe2cc,category_address=0x800feaac;
 constexpr uint32_t open_address=0x800fd07c,accept_address=0x800fe9ac;
 constexpr uint32_t sprite_image_address=0x800f306c,sprite_destroy_address=0x800f2f54;
 constexpr uint32_t world_record_address=0x8010c858;
+constexpr uint32_t campaign_unlock_count_address=0x800c28dc;
+constexpr uint32_t carousel_unlock_caller=0x800fd2d4;
 constexpr uint32_t material_return=0x8011e90c;
 constexpr unsigned max_entries=256,memory_bytes=80*1024;
 PPCFunc original_open=nullptr,original_prepare=nullptr,original_close=nullptr;
 PPCFunc original_refresh=nullptr,original_category=nullptr,original_accept=nullptr;
 PPCFunc original_sprite_image=nullptr,original_sprite_destroy=nullptr;
-PPCFunc original_world_record=nullptr;
+PPCFunc original_world_record=nullptr,original_campaign_unlock_count=nullptr;
 uint32_t guest_memory=0,guest_heap=0,owner_gui=0,owner=0,old_count=0,old_records=0;
 bool installed=false,active=false,merged=false,building=false;
 bool extended=false,accepting_extended=false;
@@ -190,7 +192,7 @@ void rebuild(PPCContext& c,bool custom,unsigned category=0){
     if(use_extended)prepare_records(c,gui,parent,false,true);
     else if(custom){prepare_records(c,gui,parent);if(!active)return;}
     else if(category==borrowed_set && !bundled_eligible(c).empty())prepare_records(c,gui,parent,true);
-    const auto actual_mode=word(c.r[13]-0x69d4);if(custom || use_extended)mem_write32(c.r[13]-0x69d4,2);
+    const auto actual_mode=word(c.r[13]-0x69d4);if(custom)mem_write32(c.r[13]-0x69d4,2);
     building=true;call(c,prepare_address,parent,gui,custom || use_extended?borrowed_set:category);building=false;
     mem_write32(c.r[13]-0x69d4,actual_mode);
     const auto event=c.r[1]-0x100;for(unsigned i=0;i<0x20;i+=4)mem_write32(event+i,0);mem_write32(event+0x10,parent);
@@ -219,8 +221,18 @@ void prepare_hook(PPCContext& c){
     ssne_call_original(c,prepare_address,original_prepare);
 }
 void close_hook(PPCContext& c){const auto parent=c.r[3];ssne_call_original(c,close_address,original_close);if(!building && parent==owner)restore_table();}
+void campaign_unlock_count_hook(PPCContext& c){
+    // Extended already contains only the levels unlocked on this profile.
+    // Keep PAL campaign mode so the stock carousel builds medals and scores.
+    // Bypass only the original campaign's positional cap on this carousel.
+    if(building && extended && c.lr==carousel_unlock_caller){
+        c.r[3]=word(counts+borrowed_set*4);
+        return;
+    }
+    ssne_call_original(c,campaign_unlock_count_address,original_campaign_unlock_count);
+}
 void refresh_hook(PPCContext& c){
-    const bool custom=(active || extended) && word(c.r[4]+0x10)==owner;const auto actual=word(c.r[13]-0x69d4);
+    const bool custom=active && word(c.r[4]+0x10)==owner;const auto actual=word(c.r[13]-0x69d4);
     if(custom)mem_write32(c.r[13]-0x69d4,2);
     if(table_active())restore_score_visibility();
     ssne_call_original(c,refresh_address,original_refresh);
@@ -308,7 +320,7 @@ void install_custom_level_menu(){
     if(installed)return;
     if(word(0x80000000)!=0x47334250u)throw std::runtime_error("Custom level menu requires the PAL game");
     struct Hook{uint32_t address;PPCFunc hook;PPCFunc* original;};
-    const std::array hooks{Hook{open_address,open_hook,&original_open},Hook{prepare_address,prepare_hook,&original_prepare},Hook{close_address,close_hook,&original_close},Hook{refresh_address,refresh_hook,&original_refresh},Hook{category_address,category_hook,&original_category},Hook{accept_address,accept_hook,&original_accept},Hook{world_record_address,world_record_hook,&original_world_record}};
+    const std::array hooks{Hook{open_address,open_hook,&original_open},Hook{prepare_address,prepare_hook,&original_prepare},Hook{close_address,close_hook,&original_close},Hook{refresh_address,refresh_hook,&original_refresh},Hook{category_address,category_hook,&original_category},Hook{accept_address,accept_hook,&original_accept},Hook{world_record_address,world_record_hook,&original_world_record},Hook{campaign_unlock_count_address,campaign_unlock_count_hook,&original_campaign_unlock_count}};
     for(const auto& h:hooks){const auto f=ssne_find_func(h.address);if(!f)throw std::runtime_error("Original custom level menu handler is unavailable");const auto previous=*ssne_hook_slot(h.address);*h.original=previous?previous:f->func;}
     for(const auto& h:hooks)ssne_install_hook(h.address,h.hook);
     installed=true;ssne::log_message("[custom-level-menu] native carousel hooks installed");

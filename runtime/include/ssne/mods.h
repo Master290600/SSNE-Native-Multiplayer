@@ -73,7 +73,7 @@ struct ModViewCamera {
   int local_player=-1;
   uint64_t sampled_ms=0;
 };
-std::optional<ModViewCamera> mod_view_camera(); // Fresh local MP view, <=250ms.
+std::optional<ModViewCamera> mod_view_camera(); // Fresh local first view, <=250ms.
 std::vector<ModItemMarker> mod_item_markers();
 std::vector<ModBoneMarker> mod_bone_markers();
 std::vector<ModMarker> mod_markers();
@@ -84,6 +84,7 @@ void set_enemy_multiplier(unsigned value);
 unsigned enemy_multiplier();
 void install_mod_hooks();
 bool mod_is_registered_enemy(uint32_t actor);
+std::optional<unsigned> mod_registered_enemy_type(uint32_t actor);
 void mod_tick(PPCContext &, unsigned player);
 ModState mod_state();
 ModOptions mod_current_options();

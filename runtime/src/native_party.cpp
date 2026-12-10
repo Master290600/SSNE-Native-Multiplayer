@@ -12,6 +12,7 @@
 #include "ssne/recomp_hooks.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <map>
 #include <cstdio>
 #include <cstdlib>
@@ -93,6 +94,27 @@ const void* movement_step_owner=nullptr;
 NativeMovementStepPrepare movement_step_prepare;
 NativeMovementStepCompleted movement_step_completed;
 PPCFunc walking_step_original=nullptr;
+std::atomic<bool> sprint_profile{false},sprint_session{false};
+std::array<std::atomic<bool>,8> sprint_held{};
+
+void apply_walking_sprint(auto& words,uint32_t actor,bool requested) {
+    if(!requested || !valid(actor,0x790) || mem_read32(actor+0x48)!=0x802121E8u ||
+       mem_read32(actor+0x328) || mem_read32(actor+0x370) ||
+       valid(mem_read32(actor+0x6C4),4))return;
+    const auto entry=mem_read32(actor+0x1E0);
+    if(!valid(entry,0x28))return;
+    const float acceleration=u2f(mem_read32(entry+0x24));
+    if(acceleration>0.f && acceleration<=1600.f/sprint_multiplier)
+        words.set(entry+0x24,f2u(acceleration*sprint_multiplier));
+}
+
+bool held_for_walking(uint32_t actor) {
+    if(!valid(actor,0x790) || replica_simulation())return false;
+    const bool party=movement_step_owner!=nullptr;
+    const unsigned slot=mem_read32(actor+(party?0x17Cu:0x178u));
+    return slot<sprint_held.size() && sprint_held[slot].load(std::memory_order_relaxed) &&
+        (party?sprint_session:sprint_profile).load(std::memory_order_relaxed);
+}
 struct MovementAnimationClock {
     uint32_t actor=0,controller=0;
     uint64_t life=0,completed=0;
@@ -105,7 +127,12 @@ std::optional<movement_step_detail::Binding> movement_binding(uint32_t actor){
 }
 
 void queued_walking_step(PPCContext& ctx){
-    const auto original=[&]{ssne_call_original(ctx,0x800A8680u,walking_step_original);};
+    const auto original=[&]{
+        movement_step_detail::ScopedWords words([](uint32_t p){return mem_read32(p);},
+                                               [](uint32_t p,uint32_t value){mem_write32(p,value);});
+        apply_walking_sprint(words,ctx.r[4],held_for_walking(ctx.r[4]));
+        ssne_call_original(ctx,0x800A8680u,walking_step_original);
+    };
     if(!movement_step_owner || !movement_step_prepare || !movement_step_completed || replica_simulation()){
         original();return;
     }
@@ -162,6 +189,10 @@ void queued_walking_step(PPCContext& ctx){
             words.set(bank+0x7C,f2u(std::max(-actions[0],0.f)));
             words.set(bank+0x10,decision.command.jump_pressed?1u:0u);
             words.set(actor+0x290,f2u(decision.command.yaw));
+            movement_step_detail::ScopedWords speed_words([](uint32_t p){return mem_read32(p);},
+                                                         [](uint32_t p,uint32_t value){mem_write32(p,value);});
+            apply_walking_sprint(speed_words,actor,decision.command.sprint &&
+                                 sprint_session.load(std::memory_order_relaxed));
             ssne_call_original(call,0x800A8680u,walking_step_original);
         }
         ctx=call;
@@ -184,6 +215,17 @@ void install_movement_steps(){
     ssne_install_hook(entry->address,queued_walking_step);
 }
 }
+
+void install_native_sprint() {
+    if(const auto* entry=ssne_find_func(0x800A8680u);entry && mem_read32(entry->address)==0x9421FE88u)
+        install_movement_steps();
+}
+void set_sprint_held(unsigned slot,bool held) {
+    if(slot<sprint_held.size())sprint_held[slot].store(held,std::memory_order_relaxed);
+}
+void set_singleplayer_sprint_enabled(bool enabled) {sprint_profile.store(enabled,std::memory_order_relaxed);}
+bool singleplayer_sprint_enabled() {return sprint_profile.load(std::memory_order_relaxed);}
+void set_coop_sprint_enabled(bool enabled) {sprint_session.store(enabled,std::memory_order_relaxed);}
 
 void native_party_set_movement_steps(const void* owner,NativeMovementStepPrepare prepare,NativeMovementStepCompleted completed){
     if(!owner || !prepare || !completed)return;

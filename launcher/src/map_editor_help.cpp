@@ -123,6 +123,7 @@ void MapEditor::start_practice() {
   view3d_ = true;
   release_capture();
   open_level();
+  campaign_open_ = false;
   int nearby = -1;
   float distance = std::numeric_limits<float>::infinity();
   for (size_t i = 0; i < doc_.objects().size(); ++i)

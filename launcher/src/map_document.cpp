@@ -90,6 +90,20 @@ std::filesystem::path safe_under(const std::filesystem::path &root,
   }
   return p;
 }
+std::filesystem::path campaign_backup(const std::filesystem::path &install,
+                                      const std::string &level) {
+  return safe_under(install, std::filesystem::path("CampaignMapBackups") /
+                                 (level + ".ssw"));
+}
+std::string map_hash(const std::vector<uint8_t> &wire) {
+  gc::Sha256 hash;
+  hash.update(wire.data(), wire.size());
+  return gc::Sha256::hex(hash.finish());
+}
+std::string map_path_hash(const std::filesystem::path &path) {
+  const auto utf8 = path.u8string();
+  return gc::sha256_file(std::string(utf8.begin(), utf8.end()));
+}
 std::string text(const launcher::JSONValue &v, const char *key) {
   auto p = v.find(key);
   need(p && p->string(), "Invalid project text field");
@@ -171,6 +185,7 @@ void Document::load(const std::filesystem::path &path) {
 }
 void Document::parse(std::vector<uint8_t> file) {
   logic_lookup_valid_=false;
+  campaign_disk_hash_.clear();
   need(file.size() >= 64 && !std::memcmp(file.data(), "CLIMAX-\0", 8),
        "Only original CLIMAX SSW maps are supported");
   const auto size = word(file, 12), compressed = word(file, 16),
@@ -394,10 +409,41 @@ void Document::write_copy(const std::filesystem::path &p) const {
   std::filesystem::create_directories(p.parent_path());
   atomic_write(p, export_bytes());
 }
+void Document::save_campaign(const std::filesystem::path &data,
+                             const std::filesystem::path &install,
+                             const std::string &level) {
+  need(slug(level), "Invalid campaign level name");
+  const auto target = safe_under(data, std::filesystem::path("files/Levels") /
+                                           (level + ".ssw"));
+  need(std::filesystem::is_regular_file(target) &&
+       std::filesystem::canonical(target) == source_,
+       "Open the installed campaign level before saving it");
+  const auto disk_hash = map_path_hash(target);
+  const auto expected = campaign_disk_hash_.empty() ? source_hash() : campaign_disk_hash_;
+  need(!disk_hash.empty() && disk_hash == expected,
+       "The installed level changed on disk. Reopen it before saving.");
+  const auto output = export_bytes();
+  const auto next_hash = map_hash(output);
+  if (next_hash != disk_hash) {
+    Document verified;
+    verified.parse(output);
+    need(verified.payload() == payload() && verified.relocations_ == relocations_,
+         "Campaign map export verification failed");
+    const auto backup = campaign_backup(install, level);
+    if (!std::filesystem::exists(backup)) {
+      need(campaign_disk_hash_.empty(), "Campaign backup is missing. Reopen the level before saving.");
+      std::filesystem::create_directories(backup.parent_path());
+      atomic_write(backup, file_);
+    } else {
+      need(std::filesystem::is_regular_file(backup), "Campaign backup is not a map file");
+    }
+    atomic_write(target, output);
+    campaign_disk_hash_ = next_hash;
+  }
+  mark_saved();
+}
 std::string Document::source_hash() const {
-  gc::Sha256 h;
-  h.update(file_.data(), file_.size());
-  return gc::Sha256::hex(h.finish());
+  return map_hash(file_);
 }
 const char *category(uint32_t t) {
   switch (t) {
@@ -494,6 +540,15 @@ void Project::save(Document &doc) const {
   check.parse(output);
   need(check.payload() == doc.payload(), "Map export verification failed");
   auto manifest = safe_under(folder, "project.json");
+  const auto backup = campaign_backup(folder.parent_path().parent_path(), level);
+  // A project made from an already edited campaign needs that exact source
+  // even if the campaign is subsequently edited again.
+  if (std::filesystem::is_regular_file(backup) &&
+      map_path_hash(backup) != doc.source_hash()) {
+    const auto source_snapshot = safe_under(folder, "source.ssw");
+    if (map_path_hash(source_snapshot) != doc.source_hash())
+      atomic_write(source_snapshot, doc.file_);
+  }
   if (doc.structural()) {
     launcher::JSONValue::Array origins;
     for (auto &o : doc.objects_)
@@ -572,7 +627,18 @@ Project Project::open(const std::filesystem::path &folder,
   need(slug(p.level), "Invalid project level");
   Document next;
   next.load(data / "files/Levels" / (p.level + ".ssw"));
-  need(next.source_hash() == text(j, "source_sha256"),
+  const auto source_hash = text(j, "source_sha256");
+  if (next.source_hash() != source_hash) {
+    const auto saved_source = safe_under(folder, "source.ssw");
+    const auto backup = campaign_backup(folder.parent_path().parent_path(), p.level);
+    for (const auto &candidate : {saved_source, backup})
+      if (std::filesystem::is_regular_file(candidate) &&
+          map_path_hash(candidate) == source_hash) {
+        next.load(candidate);
+        break;
+      }
+  }
+  need(next.source_hash() == source_hash,
        "The original map changed; this project belongs to a different map "
        "version");
   if (number(j, "schema") == 2) {

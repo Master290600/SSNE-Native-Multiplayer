@@ -12,6 +12,7 @@ struct NativeMovementCommand {
     int8_t stick_x=0,stick_y=0;
     bool jump_pressed=false;
     float yaw=0.f;
+    bool sprint=false;
 };
 
 struct NativeMovementState {
@@ -40,6 +41,13 @@ struct NativeMovementStepDecision {
     // The provider has real simulation-time credit and more queued commands.
     bool catch_up=false;
 };
+
+inline constexpr float sprint_multiplier=1.4f;
+void install_native_sprint();
+void set_sprint_held(unsigned slot,bool held);
+void set_singleplayer_sprint_enabled(bool enabled);
+bool singleplayer_sprint_enabled();
+void set_coop_sprint_enabled(bool enabled);
 
 using NativeMovementStepPrepare=std::function<NativeMovementStepDecision(const NativeMovementStepInfo&)>;
 using NativeMovementStepCompleted=std::function<void(const NativeMovementStepInfo&,const NativeMovementCommand&)>;

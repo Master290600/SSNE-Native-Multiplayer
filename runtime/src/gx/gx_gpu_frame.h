@@ -70,7 +70,7 @@ struct GpuState {
 };
 
 struct GpuCmd {
-    enum Type : uint8_t { DRAW, CLEAR, COPY_TEX, COPY_XFB } type;
+    enum Type : uint8_t { DRAW, CLEAR, COPY_TEX, COPY_XFB, WIDE_ANGLE } type;
     // DRAW: vertex block at vtx_off (stride = 24 + 12 * ntex bytes: pos f32x4, color0/1 u8x4, texcoords f32x3),
     //       indices [idx_first, idx_first + idx_count) relative to the block
     uint32_t state, vtx_off, stride, ntex, vcount, idx_first, idx_count;
@@ -93,6 +93,7 @@ struct GpuCmd {
     // keeps the base copy's texels and has this copy (out_w x out_h) at dst_col, dst_row, as the console's memory would
     uint64_t base_copy_id;
     int base_w, base_h, dst_row, dst_col;
+    float wide_angle_tan_half_x, wide_angle_strength; // WIDE_ANGLE
 };
 
 // Allocator that leaves new elements uninitialized (vertex data is written right after the buffer grows).
@@ -184,5 +185,6 @@ std::unique_ptr<GpuFrame> gpu_load_captured_frame(const std::string& path, std::
 size_t gpu_frames_queued();
 bool gpu_wait_frame(int timeout_ms);  // render thread: block until a frame is queued (or the timeout)
 void gpu_set_enabled(bool on);
+void gpu_record_wide_angle(float tan_half_horizontal,float strength);
 
 } // namespace ssne::gx

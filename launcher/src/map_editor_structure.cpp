@@ -2,8 +2,10 @@
 #include "theme.h"
 #include <algorithm>
 #include <cctype>
+#include <limits>
 #include <set>
 namespace {
+constexpr int hand_grenade_template = std::numeric_limits<int>::max();
 std::string folded(std::string s) {
   for (auto &c : s)
     c = char(std::tolower(static_cast<unsigned char>(c)));
@@ -37,10 +39,12 @@ void MapEditor::place_at(mapedit::V3 p) {
   if (placement_ < 0)
     return;
   attempt([&] {
-    auto next =
-        placement_foreign_
-            ? doc_.import_object(donor_, size_t(placement_), {p.x, p.y, p.z})
-            : doc_.duplicate(size_t(placement_), {p.x, p.y, p.z});
+    const std::array<float, 3> position{p.x, p.y, p.z};
+    auto next = placement_ == hand_grenade_template
+                    ? doc_.add_hand_grenade_pickup(position)
+                    : placement_foreign_
+                          ? doc_.import_object(donor_, size_t(placement_), position)
+                          : doc_.duplicate(size_t(placement_), position);
     placement_ = -1;
     select(int(next));
     sync_structure();
@@ -121,9 +125,9 @@ void MapEditor::structure_tools() {
       ImGui::TextColored(
           ImGui::ColorConvertU32ToFloat4(theme::kYellow),
           "Click a map surface to place %s. Shift: snap. Esc: cancel.",
-          (placement_foreign_ ? donor_ : doc_)
-              .objects()[placement_]
-              .name.c_str());
+          placement_ == hand_grenade_template
+              ? "Hand grenade pickup"
+              : (placement_foreign_ ? donor_ : doc_).objects()[placement_].name.c_str());
   }
 }
 void MapEditor::structure_popups() {
@@ -177,6 +181,20 @@ void MapEditor::structure_popups() {
   ImGui::BeginChild("templates", ImVec2(0, -45), ImGuiChildFlags_Borders);
   auto query = folded(palette_search_);
   size_t available = 0;
+  auto choose = [&](int index, bool foreign) {
+    placement_ = index;
+    placement_foreign_ = foreign;
+    drag3d_ = false;
+    message_ = "Click a map surface to place the new object; Esc cancels.";
+    ImGui::CloseCurrentPopup();
+  };
+  if ((palette_kind_ == 0 || palette_kind_ == 2) &&
+      std::string_view("hand grenade pickup").find(query) != std::string_view::npos) {
+    ++available;
+    if (ImGui::Selectable("Hand grenade pickup"))
+      choose(hand_grenade_template, false);
+    hit("template_hand_grenade_pickup");
+  }
   for (size_t i = 0; i < source.objects().size(); ++i) {
     auto &o = source.objects()[i];
     if (o.added || !source.can_duplicate(i))
@@ -202,13 +220,8 @@ void MapEditor::structure_popups() {
       continue;
     ++available;
     ImGui::PushID(int(i));
-    if (ImGui::Selectable(label.c_str())) {
-      placement_ = int(i);
-      placement_foreign_ = palette_map_ >= 0;
-      drag3d_ = false;
-      message_ = "Click a map surface to place the new object; Esc cancels.";
-      ImGui::CloseCurrentPopup();
-    }
+    if (ImGui::Selectable(label.c_str()))
+      choose(int(i), palette_map_ >= 0);
     hit(("template_" + std::to_string(i)).c_str());
     ImGui::PopID();
   }

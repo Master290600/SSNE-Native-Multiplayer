@@ -31,7 +31,7 @@ MovementTuning local_land_tuning(uint32_t actor,const EntityState& own){
     return {acceleration,movement_parameter(actor,skates?0x1EC:0x1E4),
         movement_parameter(actor,0x1F0),movement_parameter(actor,0x1F4),
         movement_parameter(actor,0x20C),movement_parameter(actor,0x214),u2f(mem_read32(0x802DA91Cu)),
-        movement_parameter(actor,0x1E0),movement_parameter(actor,0x1E4)};
+        movement_parameter(actor,0x1E0),movement_parameter(actor,0x1E4),skates};
 }
 
 bool static_movement_contact(const ssne::NativeSegmentHit& hit){
@@ -418,7 +418,10 @@ std::optional<WeaponGaitInput> render_local_movement(PPCContext& context,LocalMo
         if(command_stream!=identity){command_motion.reset();command_stream=identity;}
         motion.reset();
         // A supported ledge can temporarily have no published mode row.
-        const auto command_tune=plausible_tuning(tune)?tune:local_land_tuning(actor,own);
+        auto command_tune=plausible_tuning(tune)?tune:local_land_tuning(actor,own);
+        if(const auto found=own.properties.find("powerups");found!=own.properties.end())
+            if(const auto* values=std::get_if<std::vector<float>>(&found->second);values && !values->empty())
+                command_tune.skating=(*values)[0]!=0.f;
         const auto commands=client.movement_commands(identity,completed,now,yaw);
         CommandMovement::PeerPositions peers;
         // The stepper caps speed at 160 units/s. Exclude players beyond the

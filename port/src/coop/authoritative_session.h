@@ -14,12 +14,19 @@
 #include <vector>
 
 namespace port::coop {
+inline constexpr auto hand_grenade_reserves_key = "Session.HandGrenades.Reserves";
+inline constexpr auto hand_grenades_enabled_key = "Session.HandGrenades.Enabled";
+inline constexpr auto sprint_enabled_key = "Session.Sprint.Enabled";
+bool sprint_enabled(const WorldState&);
+bool mirrored_levels_enabled(const WorldState&);
+bool regeneration_enabled(const WorldState&);
 struct ControlInput {
     ssne::PadState pad;
     uint16_t pressed=0;
     int32_t yaw=0,pitch=0; // radians * 1,000,000; requests, never authoritative transforms
     uint8_t weapon=255;
     std::array<uint8_t,8> preferences{255,255,255,255,255,255,255,255};
+    bool hand_grenade=false, sprint=false;
 };
 // Latest local controls and retained edges, read by presentation only.
 struct LocalControlSample {
@@ -100,6 +107,10 @@ public:
     // Confirmed map/mode/rule changes invalidate human confirmations. Bots
     // remain ready; delayed requests carry the previous opaque lobby token.
     void reset_lobby_readiness();
+    void set_hand_grenades_enabled(bool);
+    void set_sprint_enabled(bool);
+    void set_mirrored_levels_enabled(bool);
+    void set_regeneration_enabled(bool);
     bool begin_lobby_game();
     // Roll back only a failed menu-side bind/queue before loading begins.
     bool cancel_lobby_game();
@@ -173,6 +184,8 @@ public:
     void ready(uint64_t epoch);
     void lobby_ready(bool);
     void submit_input(ControlInput);
+    bool request_hand_grenade();
+    int hand_grenade_ammo() const;
     LocalControlSample local_control() const;
     std::vector<ssne::NativeMovementCommand> movement_commands(MovementStreamIdentity,uint64_t completed,double now,float yaw);
     // Guest-thread commit watermark, never the socket's newer un-applied world.

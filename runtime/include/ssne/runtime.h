@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <functional>
+#include <span>
 
 #include "ssne/ppc_context.h"
 
@@ -62,6 +63,8 @@ bool netplay_render_discard();
 bool netplay_render_local();
 bool netplay_render_ui();
 bool netplay_render_world_camera();
+void set_mirrored_levels_enabled(bool enabled);
+bool mirrored_levels_active();
 bool netplay_world_ready();
 // Refresh the original GUI input cache while a native network menu owns input.
 void refresh_native_menu_input(PPCContext&);
@@ -72,6 +75,21 @@ bool mouse_aim_active();
 // True while the player controls Sam (the game ran its per-frame look update in the last 200 ms) or drives a
 // vehicle: false in menus, cutscenes, loading and the pause screen.
 bool player_control_active();
+// The PC quick throw is separate from the equipped weapon and launcher ammo.
+void request_hand_grenade();
+int hand_grenade_ammo();  // -1 when the quick throw is unavailable.
+void set_singleplayer_hand_grenades_enabled(bool enabled);
+void set_coop_hand_grenades_enabled(bool enabled);
+bool coop_hand_grenades_enabled();
+bool is_hand_grenade(uint32_t projectile);  // Guest-thread render callbacks.
+uint32_t hand_grenade_sound_sequence();  // Increments on an accepted local throw.
+void set_hand_grenade_sound_override(bool active);
+void set_replica_hand_grenades(std::span<const uint32_t> projectiles);
+// Only the authoritative session calls these on the guest thread.
+bool hand_grenades_supported();
+void set_hand_grenade_owner(unsigned slot, uint64_t generation);
+void request_coop_hand_grenade(unsigned slot, uint64_t generation);
+int coop_hand_grenade_ammo(unsigned slot);
 // The player is driving a vehicle (jeep, combine harvester).
 bool player_in_vehicle();
 // The controller port (0-3) of the player the keyboard and mouse play (multiplayer): mouse aim, the weapon number keys
@@ -89,6 +107,7 @@ void set_paused(bool paused);
 bool paused();
 // Gameplay vertical field of view in degrees (the game uses 63); 0 = original.
 void set_fov(float degrees);
+void set_wide_angle_comfort(unsigned strength);
 // Skip intros: when the game shows its first logo screen (Legal.sst), press Start for the player, which takes the
 // game straight to the main menu (the publisher/developer logos and videos and the title screen are skipped).
 void set_skip_intros(bool on);

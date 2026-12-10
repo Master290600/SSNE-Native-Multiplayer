@@ -1,6 +1,8 @@
 #include "mod_menu.h"
+#include "gc/extra_pickups.h"
 #include "settings_menu.h"
 #include "settings_menu_i18n.h"
+#include "ssne/gx_gpu.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -31,18 +33,20 @@ struct CatalogChoice {
 std::vector<CatalogChoice> spawn_catalog(const ssne::ModState& state, int category, bool global) {
     const auto& catalog = ssne::mod_catalog();
     std::vector<CatalogChoice> choices;
-    if (global) {
-        for (const auto& entry : catalog) {
-            if (entry.enemy ? category != 0 : (category == 0 || entry.weapon != (category == 1))) continue;
-            const bool loaded = std::any_of(state.templates.begin(), state.templates.end(), [&](const auto& t) {
-                return t.enemy == entry.enemy && t.type == entry.type;
-            });
-            const bool available = !entry.availability_note && (!entry.enemy || loaded);
-            const char* note = entry.availability_note;
-            if (!note && entry.enemy && !loaded) note = "Not loaded in this level";
-            choices.push_back({(entry.enemy ? 0x80000000u : 0x40000000u) | entry.type, entry.name, note, available});
-        }
-    } else {
+    for (const auto& entry : catalog) {
+        // Added pickups are actual world items even when this level has no authored template.
+        const bool extra_pickup = !entry.enemy && entry.type == gc::extra_pickups::hand_grenade_spawn;
+        if (!global && !extra_pickup) continue;
+        if (entry.enemy ? category != 0 : (category == 0 || entry.weapon != (category == 1))) continue;
+        const bool loaded = std::any_of(state.templates.begin(), state.templates.end(), [&](const auto& t) {
+            return t.enemy == entry.enemy && t.type == entry.type;
+        });
+        const bool available = !entry.availability_note && (!entry.enemy || loaded);
+        const char* note = entry.availability_note;
+        if (!note && entry.enemy && !loaded) note = "Not loaded in this level";
+        choices.push_back({(entry.enemy ? 0x80000000u : 0x40000000u) | entry.type, entry.name, note, available});
+    }
+    if (!global) {
         for (const auto& t : state.templates) {
             if (t.enemy != (category == 0)) continue;
             if (!t.enemy) {
@@ -105,7 +109,9 @@ void draw_spawn_controls(const ModMenuControls& controls, const ssne::ModState& 
     }
     menu_ui::SeparatorText("Catalog");
     if (menu_ui::Checkbox("Show global catalog", &global)) selected = 0;
+    menu_trace_cheat_widget("cheat_catalog_global", true);
     if (menu_ui::Combo("Category", &category, "Enemies\0Weapons\0Items / ammunition\0")) selected = 0;
+    menu_trace_cheat_widget("cheat_catalog_category", true);
     const auto choices = spawn_catalog(state, category, global);
     ImGui::SetNextItemWidth(-1);
     if (ImGui::InputTextWithHint("##catalog-search", menu_ui::text("Search by name"), search.InputBuf, sizeof(search.InputBuf))) {
@@ -116,12 +122,13 @@ void draw_spawn_controls(const ModMenuControls& controls, const ssne::ModState& 
     if (ImGui::BeginListBox("##spawn-choices", ImVec2(-1, ImGui::GetTextLineHeightWithSpacing() * 7))) {
         bool matches = false;
         for (const auto& choice : choices) {
-            if (!search.PassFilter(choice.name.c_str())) continue;
+            const char* title=menu_ui::text(choice.name.c_str());
+            if (!search.PassFilter(title) && !search.PassFilter(choice.name.c_str())) continue;
             matches = true;
             ImGui::PushID(choice.name.c_str());
             ImGui::PushID(static_cast<int>(choice.id));
             ImGui::BeginDisabled(!choice.available);
-            if (ImGui::Selectable(choice.name.c_str(), selected && selected == choice.id)) selected = choice.id;
+            if (ImGui::Selectable(title, selected && selected == choice.id)) selected = choice.id;
             if (choice.available) menu_trace_cheat_widget(("cheat_catalog_" + std::to_string(choice.id)).c_str(), true);
             if (choice.note && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                 menu_ui::SetTooltip("%s", menu_ui::text(choice.note));
@@ -137,7 +144,7 @@ void draw_spawn_controls(const ModMenuControls& controls, const ssne::ModState& 
     const auto choice = std::find_if(choices.begin(), choices.end(), [&](const auto& value) {
         return selected && value.available && value.id == selected;
     });
-    if (choice != choices.end()) ImGui::TextWrapped("%s", choice->name.c_str());
+    if (choice != choices.end()) ImGui::TextWrapped("%s", menu_ui::text(choice->name.c_str()));
     else menu_ui::TextWrapped("Select an entry in the catalog.");
     ImGui::BeginDisabled(!enabled);
     menu_ui::TextUnformatted("Count");
@@ -207,10 +214,16 @@ void draw_aim_controls(const ModMenuControls& controls, const ssne::ModState& st
 void draw_mod_overlay(float x,float y,float w,float h){
 ImVec2 p0(x,y);auto dl=ImGui::GetBackgroundDrawList();
     auto options=ssne::mod_current_options();
+    const auto projection=ssne::gpu_renderer_wide_angle();
+    const auto position=[&](float u,float v) {
+        if(projection.distance==0.f)return ImVec2(p0.x+u*w,p0.y+v*h);
+        const auto mapped=projection.forward(u*2.f-1.f,v*2.f-1.f);
+        return ImVec2(p0.x+(mapped[0]*.5f+.5f)*w,p0.y+(mapped[1]*.5f+.5f)*h);
+    };
     if((options.esp || options.item_esp || options.bone_esp)) {
         dl->PushClipRect(p0,ImVec2(p0.x+w,p0.y+h),true);
         for(auto &m:ssne::mod_item_markers()) {
-            ImVec2 p(p0.x+m.x*w,p0.y+m.y*h);
+            const auto p=position(m.x,m.y);
             auto color=m.kind==ssne::ModItemKind::Health?IM_COL32(80,255,100,255):m.kind==ssne::ModItemKind::Armor?IM_COL32(90,170,255,255):m.kind==ssne::ModItemKind::Secret?IM_COL32(230,110,255,255):IM_COL32(255,190,65,255);
             dl->AddRect(ImVec2(p.x-5,p.y-5),ImVec2(p.x+5,p.y+5),color,0,0,2);
             std::string label=m.kind==ssne::ModItemKind::Secret?"Secret":ssne::mod_type_name(false,m.type);
@@ -220,14 +233,14 @@ ImVec2 p0(x,y);auto dl=ImGui::GetBackgroundDrawList();
         }
         auto bones=ssne::mod_bone_markers();
         for(auto &b:bones) {
-            ImVec2 p(p0.x+b.x*w,p0.y+b.y*h);
+            const auto p=position(b.x,b.y);
             auto color=b.target?IM_COL32(255,215,40,255):IM_COL32(80,240,245,255);
-            if(b.parent>=0)for(auto &a:bones)if(a.enemy==b.enemy && int(a.index)==b.parent){dl->AddLine(p,ImVec2(p0.x+a.x*w,p0.y+a.y*h),IM_COL32(80,240,245,210),1.5f);break;}
+            if(b.parent>=0)for(auto &a:bones)if(a.enemy==b.enemy && int(a.index)==b.parent){dl->AddLine(p,position(a.x,a.y),IM_COL32(80,240,245,210),1.5f);break;}
             dl->AddCircleFilled(p,b.target?4.f:2.5f,color,8);
             if(options.bone_names){std::string name=std::to_string(b.index)+": "+b.name;dl->AddText(ImVec2(p.x+5,p.y-6),color,name.c_str());}
         }
         for(auto &m:ssne::mod_markers()) {
-            ImVec2 p(p0.x+m.x*w,p0.y+m.y*h);
+            const auto p=position(m.x,m.y);
             auto color=m.target&&options.aimbot?IM_COL32(255,210,40,255):IM_COL32(255,90,90,255);
             dl->AddCircle(p,7,color,12,2);
             if(options.esp_health && m.max_health>0) {

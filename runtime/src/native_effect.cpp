@@ -8,8 +8,11 @@
 #include "ssne/native_party.h"
 #include "ssne/mods.h"
 #include "hitmarker_view.h"
+#include "ssne/combat_hud.h"
 #include "ssne/native_spatial_audio_pan.h"
 #include <cmath>
+#include "ssne/native_movement_step.h"
+#include <bit>
 #include <atomic>
 #include <deque>
 #include <mutex>
@@ -26,6 +29,7 @@ namespace {
 PPCFunc original=nullptr,original_damage=nullptr,original_shot=nullptr;std::atomic<bool> authoritative{false};uint64_t sequence=0,shot_sequence=0,subscription=0;
 thread_local bool presenting=false;thread_local uint64_t presentation_damage_calls=0;
 thread_local uint32_t energy_transition_object=0;
+thread_local ReplicaSirianChargeEffects replica_sirian_charge_effects;
 thread_local unsigned energy_transition_skipped=0;
 std::deque<NativeRocketEffect> history;std::mutex effect_mutex;
 uint64_t producer_epoch=1;
@@ -98,6 +102,11 @@ uint64_t trail_sequence=0;
 std::optional<uint32_t> replica_trail_frame;
 struct TrailView {uint32_t matrix;std::array<uint32_t,12> root;std::array<float,12> camera;unsigned owner=0;};
 std::map<uint32_t,TrailView> replica_trail_views;
+struct OwnerTracer {
+    uint32_t proxy=0,actor=0;
+    std::array<float,3> target{};
+};
+std::array<OwnerTracer,4> owner_tracers{};
 bool readable(uint32_t p,unsigned n){return p>=0x80000000u && n<=guest_ram_size() && p<=guest_ram_end()-n;}
 #include "native_spatial_audio.inc"
 void rocket_source_hook(PPCContext& c) {
@@ -145,6 +154,30 @@ struct NativeExplosionClass {uint32_t table,size,initialize,update;};
 constexpr NativeExplosionClass explosion_classes[]={{0x802174C8u,0x4FC,0x800EC4ACu,0x800EB8C0u},{0x802170C8u,0x58,0x800E91C4u,0x800E82A4u},{0x80216110u,0x6C,0x800E0A80u,0x800E01A4u},{0x80215F78u,0x60,0x800DEEC0u,0x800DE984u},{0x802159E0u,0x60,0x800DEEC0u,0x800DE984u}};
 bool explosion_class_valid(const NativeExplosionClass& type){return mem_read32(type.table+0x24)==type.initialize && mem_read32(type.table+0x34)==type.update && mem_read32(type.table+0x44)==0x800CD740u && ssne_find_func(type.initialize) && ssne_find_func(type.update);}
 uint32_t signature(const std::array<float,10>& values){uint32_t hash=2166136261u;for(auto value:values){const auto bits=f2u(value);for(unsigned byte=0;byte<4;++byte){hash^=(bits>>(byte*8))&255u;hash*=16777619u;}}return hash;}
+using HudWeapon = combat_hud::Weapon;
+struct HudProjectileHit { uint32_t owner=0; HudWeapon weapon=HudWeapon::Unknown; };
+thread_local HudProjectileHit hud_projectile_hit;
+
+HudProjectileHit identify_hud_projectile(const PPCContext& c) {
+    if(!readable(c.r[4],0x28) || mem_read32(c.r[4])!=2)return {};
+    const auto owner=mem_read32(c.r[4]+0xC);
+    if(!readable(owner,0x790) || mem_read32(owner+0x48)!=0x802121E8u)return {};
+    for(const auto projectile : {c.r[31],c.r[30]}) {
+        if(!readable(projectile,0xCC) || mem_read32(projectile+0xC8)!=owner)continue;
+        switch(mem_read32(projectile+0x48)){
+        case 0x801FEB30u:
+            return {owner,is_hand_grenade(projectile)?HudWeapon::HandGrenade:HudWeapon::GrenadeLauncher};
+        case 0x802000C8u: case 0x80201AF0u:
+            return {owner,HudWeapon::GrenadeLauncher};
+        case 0x802022E0u: return {owner,HudWeapon::RocketLauncher};
+        case 0x80200598u: return {owner,HudWeapon::SirianGun};
+        case 0x801FF860u: return {owner,HudWeapon::Minigun};
+        case 0x801FD0B0u: return {owner,HudWeapon::Cannon};
+        }
+    }
+    return {};
+}
+
 void damage_hook(PPCContext& c){
     // 8007223C combines original model retirement/construction with one area
     // damage message. The replica reuses that lifecycle but drops exactly this
@@ -168,6 +201,11 @@ void damage_hook(PPCContext& c){
         if(source!=rocket_sources.end() && mem_read32(c.r[4]+0xC)==source->second.attack.actor && mem_read32(c.r[31]+0xC8)==source->second.attack.actor){rocket_damage_trace=source->second;
             if(getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_COOP_TRACE_LIFETIMES"))log_message("[coop-rocket-damage-dispatch] projectile="+std::to_string(c.r[31])+" shot="+std::to_string(source->second.attack.shot)+" source="+std::to_string(source->second.attack.actor)+" slot="+std::to_string(source->second.attack.slot)+" generation="+std::to_string(source->second.identity.generation));}
     }
+    struct RestoreHudProjectile {
+        HudProjectileHit previous;
+        ~RestoreHudProjectile(){hud_projectile_hit=previous;}
+    } inspected{hud_projectile_hit};
+    if(const auto projectile=identify_hud_projectile(c);projectile.owner)hud_projectile_hit=projectile;
     ssne_call_original(c,0x8000DF58,original_damage);
 }
 std::array<uint32_t,3> bullet_counts(const PPCContext& c){return {mem_read32(c.r[13]-0x5FD0),mem_read32(c.r[13]-0x5F58),mem_read32(0x8028B8C8)};}
@@ -197,8 +235,23 @@ void trail_hook(PPCContext& c){
         }
     }
     if(capture){for(unsigned point=0;point<2;++point)for(unsigned axis=0;axis<3;++axis)event.vectors[point*3+axis]=u2f(mem_read32(c.r[3+point]+axis*4));std::string why;capture=validate_native_bullet_trail(event,why);}
-    const auto before=capture?mem_read32(c.r[13]-0x5490):0;
+    const auto before=mem_read32(c.r[13]-0x5490);
+    uint32_t actor=0;
+    std::array<float,3> target{};
+    if(before<owner_tracers.size() && (caller==0x8005650Cu || caller==0x8006143Cu || caller==0x80057AA8u) &&
+       readable(c.r[3]-0x180,0x1D8) && readable(c.r[4],12)) {
+        const auto weapon=c.r[3]-0x180;
+        const unsigned slot=caller==0x8005650Cu?1:caller==0x8006143Cu?2:4;
+        const auto owner=mem_read32(weapon+0x1D4);
+        if(readable(owner,0x790) && mem_read32(owner+0x48)==0x802121E8u &&
+           (mem_read32(owner+0x4BC+24*slot)==weapon || mem_read32(owner+0x4C0+24*slot)==weapon)) {
+            actor=owner;
+            for(unsigned axis=0;axis<3;++axis)target[axis]=u2f(mem_read32(c.r[4]+axis*4));
+        }
+    }
     ssne_call_original(c,0x800EE020,original_trail);
+    if(before<owner_tracers.size() && mem_read32(c.r[13]-0x5490)==before+1)
+        owner_tracers[before]={mem_read32(0x802D90CCu+before*4),actor,target};
     if(capture && before<4 && mem_read32(c.r[13]-0x5490)==before+1){
         std::lock_guard lock(effect_mutex);event.sequence=++trail_sequence;retain_native_event(trails,event);
         if(getenv("SSNE_TEST_HIDDEN") && (getenv("SSNE_COOP_TRACE_LIFETIMES") || getenv("SSNE_DEV_CYCLE_LOOK")))log_message("[coop-bullet-trail-host] sequence="+std::to_string(event.sequence)+" payload="+std::to_string(trail_signature(event))+" mask="+std::to_string(event.mask)+" owner_view="+std::to_string(event.view[0]!=0)+" owner_slot="+std::to_string(int(event.view[0])-1)+" caller="+std::to_string(caller));
@@ -228,7 +281,10 @@ bool update_replica_bullet_trails(PPCContext& context,std::string& error){
         ssne_call(call,0x800EE020);
         if(mem_read32(context.r[13]-0x5490)!=before+1 || !readable(mem_read32(0x802D90CCu+before*4),0x38)){error="Native bullet trail was not created";return false;}
         if(event.view[0]!=0){const auto proxy=mem_read32(0x802D90CCu+before*4),matrix=mem_read32(proxy+4);if(!readable(matrix,48)){error="Native first-person trail matrix unavailable";return false;}
-            TrailView view{matrix};view.owner=unsigned(event.view[0])-1;std::copy_n(event.view.begin()+1,12,view.camera.begin());for(unsigned i=0;i<12;++i)view.root[i]=mem_read32(matrix+i*4);replica_trail_views[proxy]=view;}
+            const auto owner_slot=unsigned(event.view[0])-1;
+            const auto actor=owner_slot<native_party_capacity()?mem_read32(native_party_registry()+4*owner_slot):0u;
+            owner_tracers[before]={proxy,actor,{event.vectors[3],event.vectors[4],event.vectors[5]}};
+            TrailView view{matrix};view.owner=owner_slot;std::copy_n(event.view.begin()+1,12,view.camera.begin());for(unsigned i=0;i<12;++i)view.root[i]=mem_read32(matrix+i*4);replica_trail_views[proxy]=view;}
         if(getenv("SSNE_TEST_HIDDEN") && (getenv("SSNE_COOP_TRACE_LIFETIMES") || getenv("SSNE_DEV_CYCLE_LOOK")))log_message("[coop-bullet-trail-client] sequence="+std::to_string(event.sequence)+" payload="+std::to_string(trail_signature(event))+" mask="+std::to_string(event.mask)+" owner_view="+std::to_string(event.view[0]!=0)+" owner_slot="+std::to_string(int(event.view[0])-1)+" frame="+std::to_string(frame)+" active="+std::to_string(before+1)+" pending="+std::to_string(replica_trails.size()-1)+" damage_calls="+std::to_string(presentation_damage_calls));
         replica_trails.pop_front();
     }
@@ -265,17 +321,33 @@ void subtract_with_provenance(PPCContext& c) {
             log_message("[coop-rocket-damage-observed] shot="+std::to_string(provenance->attack.shot)+" source="+std::to_string(provenance->attack.actor)+" stable_source="+std::to_string(provenance->identity.entity)+" slot="+std::to_string(provenance->attack.slot)+" generation="+std::to_string(provenance->identity.generation)+" victim="+std::to_string(victim)+" target="+std::to_string(target.entity)+" before="+std::to_string(before)+" after="+std::to_string(after)+" amount="+std::to_string(amount));
     }
 }
+HudWeapon hud_weapon_for_damage(uint32_t source,uint32_t flags) {
+    if(rocket_damage_trace && rocket_damage_trace->attack.actor==source)return HudWeapon::RocketLauncher;
+    if(hud_projectile_hit.owner==source)return hud_projectile_hit.weapon;
+    if(!readable(source,0x790))return HudWeapon::Unknown;
+    // The verified hitscan scope survives a weapon switch. Generic delayed
+    // blast messages without a matching owner scope must not guess the weapon.
+    if((flags&0x400000u) && attack_trace.actor!=source)return HudWeapon::Unknown;
+    const auto selected=attack_trace.actor==source?attack_trace.weapon:mem_read32(source+0x5DC);
+    if(selected>=12)return HudWeapon::Unknown;
+    if(selected==1 && mem_read32(source+0x4BC+24+12)>1)return HudWeapon::DualPistols;
+    return HudWeapon(selected+1);
+}
+
 struct MarkerDamage {
     uint32_t victim=0;
     unsigned slot=0;
     uint64_t generation=0;
     float health=0,armor=0;
+    std::optional<combat_hud::Event> hud;
 };
 MarkerDamage marker_damage(const PPCContext& c,bool player) {
     if(presenting || replica_simulation() || !readable(c.r[4],12))return {};
     const uint32_t source=mem_read32(c.r[4]+8),victim=c.r[3];
     const auto slot=combo_feedback_slot(source);
-    if(!slot || source==victim || (player ? !combo_feedback_slot(victim) : !mod_is_registered_enemy(victim)))return {};
+    if(!slot || source==victim)return {};
+    const auto enemy=player?std::optional<unsigned>{}:mod_registered_enemy_type(victim);
+    if(player ? !combo_feedback_slot(victim) : !enemy)return {};
     const float health=u2f(mem_read32(victim+0xCC));
     if(!std::isfinite(health) || health<=0)return {};
     MarkerDamage result{victim,*slot,0,health,player?u2f(mem_read32(victim+0x390)):0.f};
@@ -289,11 +361,27 @@ MarkerDamage marker_damage(const PPCContext& c,bool player) {
                                    rocket_damage_trace->identity.generation!=shooter.generation))return {};
         result.generation=shooter.generation;
     }
+    if(enemy){
+        combat_hud::Event event;
+        event.player=*slot;
+        event.enemy=*enemy;
+        event.weapon=hud_weapon_for_damage(source,mem_read32(c.r[4]+4));
+        for(unsigned axis=0;axis<3;++axis)event.position[axis]=u2f(mem_read32(victim+0x20+axis*4));
+        const float height=u2f(mem_read32(victim+0xD0));
+        event.position[1]+=std::isfinite(height) && height>.1f && height<30.f ? height : 1.5f;
+        result.hud=event;
+    }
     return result;
 }
 void commit_marker(PPCContext& ctx,const MarkerDamage& damage,float health,float armor){
     if(!damage.victim || !std::isfinite(health) || !(health<damage.health || armor<damage.armor))return;
     const bool kill=health<=0;
+    if(damage.hud && health<damage.health){
+        auto event=*damage.hud;
+        event.damage=damage.health-health;
+        event.kill=kill;
+        combat_hud::authority.record(event);
+    }
     if(damage.generation){
         std::lock_guard lock(effect_mutex);
         auto& counts=marker_counts[damage.slot];
@@ -468,6 +556,35 @@ void loop_stop_hook(PPCContext& c) {
 }
 #include "native_weapon_audio_calls.inc"
 #include "native_player_notices.inc"
+bool play_host_pickup_sound(PPCContext& c,uint32_t actor) {
+    if(!authoritative || presenting || !original_shot || c.r[4]!=0)return false;
+    const auto owner=combo_feedback_slot(actor);
+    if(!owner)return false;
+    NativeFeedbackEvent pickup;
+    pickup.kind=5;
+    pickup.code=c.r[3];
+    pickup.variant=*owner;
+    for(unsigned i=0;i<3;++i)pickup.values[i]=u2f(mem_read32(actor+0x20+i*4));
+    std::string error;
+    if(!validate_native_feedback(pickup,error))return false;
+
+    const bool local=int(*owner)==netplay_local_player();
+    if(local)ssne_call_original(c,0x8010E7B0,original_shot);
+    else{
+        c.r[4]=actor+0x20;
+        play_limited_spatial_voice(c,SpatialSoundRange::Pickup);
+    }
+    {
+        std::lock_guard lock(effect_mutex);
+        pickup.sequence=++feedback_sequence;
+        retain_native_event(feedback_events,pickup);
+    }
+    track_shot_voice(c.r[3],0x200000000ull+pickup.sequence);
+    log_message("[coop-pickup-sound-host] sequence="+std::to_string(pickup.sequence)+
+                " slot="+std::to_string(pickup.variant)+" code="+std::to_string(pickup.code)+
+                " voice="+std::to_string(int32_t(c.r[3]))+" local="+std::to_string(local));
+    return true;
+}
 void shot_hook(PPCContext& c) {
     NativeFeedbackEvent secret;
     const auto trigger=c.r[28];
@@ -490,34 +607,8 @@ void shot_hook(PPCContext& c) {
         play_host_combo_cue(c,combo);
         return;
     }
-    NativeFeedbackEvent pickup;pickup.kind=5;pickup.code=c.r[3];
     const bool pickup_call=c.lr==0x800C17C4u || c.lr==0x800C1F88u || c.lr==0x800C1FA0u;
-    const auto pickup_actor=c.r[c.lr==0x800C17C4u?31:30];
-    const auto pickup_owner=authoritative && !presenting && pickup_call && c.r[4]==0?
-        combo_feedback_slot(pickup_actor):std::nullopt;
-    if(pickup_owner){
-        pickup.variant=*pickup_owner;
-        for(unsigned i=0;i<3;++i)pickup.values[i]=u2f(mem_read32(pickup_actor+0x20+i*4));
-        std::string why;
-        if(validate_native_feedback(pickup,why)){
-            const bool local=int(*pickup_owner)==netplay_local_player();
-            if(local)ssne_call_original(c,0x8010E7B0,original_shot);
-            else{
-                c.r[4]=pickup_actor+0x20;
-                play_limited_spatial_voice(c,SpatialSoundRange::Pickup);
-            }
-            {
-                std::lock_guard lock(effect_mutex);
-                pickup.sequence=++feedback_sequence;
-                retain_native_event(feedback_events,pickup);
-            }
-            track_shot_voice(c.r[3],0x200000000ull+pickup.sequence);
-            log_message("[coop-pickup-sound-host] sequence="+std::to_string(pickup.sequence)+
-                        " slot="+std::to_string(pickup.variant)+" code="+std::to_string(pickup.code)+
-                        " voice="+std::to_string(int32_t(c.r[3]))+" local="+std::to_string(local));
-            return;
-        }
-    }
+    if(pickup_call && play_host_pickup_sound(c,c.r[c.lr==0x800C17C4u?31:30]))return;
     NativeFeedbackEvent step;step.kind=10;step.code=c.r[3];
     const auto step_owner=authoritative && !presenting && (c.lr==0x800B7CCCu || c.lr==0x800B7D2Cu)?native_notice_owner(step_controller,0x174):std::nullopt;
     bool capture_step=step_owner && c.r[4]==0;
@@ -726,6 +817,8 @@ void show_native_hitmarker(bool kill,unsigned view_slot){
     expiry.store(hitmarker_clock_ms()+(kill?kill_duration_ms:hit_duration_ms),std::memory_order_relaxed);
 }
 void clear_native_hitmarkers(){
+    combat_hud::authority.clear();
+    combat_hud::replica.clear();
     std::lock_guard lock(effect_mutex);
     marker_counts={};
     for(auto& timer:marker_expiry){timer.hit.store(0,std::memory_order_relaxed);timer.kill.store(0,std::memory_order_relaxed);}
@@ -734,6 +827,11 @@ std::array<NativeHitmarkerCounts,8> native_hitmarker_counts(){std::lock_guard lo
 void install_native_hitmarker_hooks(){
     if(original_subtract || mem_read32(0x80000000u)!=0x47334250u || mem_read32(0x8009D014u)!=0x9421FFF0u)return;
     if(const auto entry=ssne_find_func(0x8009D014u)){original_subtract=entry->func;ssne_install_hook(0x8009D014u,subtract_diagnostic);}
+    if(!original_damage && mem_read32(0x8000DF58u)==0x9421FFF8u)
+        if(const auto entry=ssne_find_func(0x8000DF58u)){
+            original_damage=entry->func;
+            ssne_install_hook(entry->address,damage_hook);
+        }
 }
 void native_hitmarker_player_damage(PPCContext& c,void (*original_damage_fn)(PPCContext&)){
     const auto damage=marker_damage(c,true);
@@ -774,8 +872,8 @@ bool validate_native_rocket_effect(const NativeRocketEffect& e,std::string& erro
 bool install_native_rocket_effect_capture(bool host,std::string& error) {
     if(!install_spatial_audio(error))return false;
     if(!install_native_player_notices(error) || !install_native_emitter_capture(error) || !install_native_casing_capture(error) || !install_native_surface_capture(error) || !install_native_beam_capture(error) || !install_native_bomb_feedback_capture(error) || !install_native_hit_feedback(error))return false;
-    for(const auto [address,signature]:{std::pair{0x800EE020u,0x9421FF68u},std::pair{0x800EDFBCu,0x9421FFE8u}})if(!ssne_find_func(address) || mem_read32(address)!=signature){error="Native bullet trail lifecycle unavailable";return false;}
-    if(!original_trail){original_trail=ssne_find_func(0x800EE020)->func;ssne_install_hook(0x800EE020,trail_hook);}
+    if(!install_native_bullet_trails() || !ssne_find_func(0x800EDFBCu) ||
+       mem_read32(0x800EDFBCu)!=0x9421FFE8u){error="Native bullet trail lifecycle unavailable";return false;}
     if(mem_read32(0x80000000u)!=0x47334250u || !ssne_find_func(0x800D653C) || mem_read32(0x800D653C)!=0x9421FF20u || !ssne_find_func(0x800D6EFC) || mem_read32(0x800D6EFC)!=0x9421FFE0u || !ssne_find_func(0x800EEA90) || mem_read32(0x800EEA90)!=0x9421FFC8u || !ssne_find_func(0x8000DF58) || mem_read32(0x8000DF58)!=0x9421FFF8u){error="Native rocket effect lifecycle unavailable";return false;}
     if(!ssne_find_func(0x8010E7B0) || mem_read32(0x8010E7B0)!=0x9421FFE0u || !ssne_find_func(0x8010EAE0) || mem_read32(0x8010EAE0)!=0x9421FFE0u){error="Native weapon-shot audio lifecycle unavailable";return false;}
     for(const auto [address,signature]:{std::pair{0x8010E86Cu,0x9421FFE0u},std::pair{0x800DB980u,0x9421FFB8u},std::pair{0x800DB850u,0x9421FFE0u}})if(!ssne_find_func(address) || mem_read32(address)!=signature){error="Native feedback lifecycle unavailable";return false;}
@@ -818,6 +916,11 @@ std::vector<NativeBulletImpact> native_bullet_impact_history(){std::lock_guard l
 std::vector<NativeBulletTrail> native_bullet_trail_history(){std::lock_guard lock(effect_mutex);return {trails.begin(),trails.end()};}
 std::vector<NativeWeaponEmitter> native_weapon_emitter_history(){std::lock_guard lock(effect_mutex);return {emitters.begin(),emitters.end()};}
 bool validate_native_weapon_emitter(const NativeWeaponEmitter& e,std::string& error){return emitter_event_valid(e,error);}
+bool install_native_gas_cadence() {
+    std::string error;
+    return install_native_emitter_capture(error);
+}
+
 void present_local_gas_stream(PPCContext& c,uint32_t actor,uint64_t epoch,bool firing,double now){
     render_owner_gas(c,actor,epoch,firing,now);
 }
@@ -849,6 +952,44 @@ bool play_native_bullet_trail(PPCContext& context,const NativeBulletTrail& event
     if(!context_ok(context) || !validate_native_bullet_trail(event,error)){if(error.empty())error="Native bullet trail context unavailable";return false;}
     if(replica_trails.size()>=32768){error="Native bullet trail presentation queue overflow";return false;}
     replica_trails.push_back(event);return true;
+}
+bool install_native_weapon_casings(){
+    std::string error;
+    return install_native_casing_capture(error);
+}
+void set_replica_sirian_charge_effects(const ReplicaSirianChargeEffects& effects) {
+    replica_sirian_charge_effects=effects;
+}
+bool replica_owns_sirian_charge_effect(uint32_t proxy,uint32_t actor) {
+    if(!proxy || !actor || actor!=replica_sirian_charge_effects.owner)return false;
+    const auto& proxies=replica_sirian_charge_effects.proxies;
+    return std::find(proxies.begin(),proxies.end(),proxy)!=proxies.end();
+}
+std::optional<float> native_owner_casing_age(uint32_t proxy,uint32_t actor){
+    const auto record=casing_owners.find(proxy);
+    if(record==casing_owners.end() || record->second.second!=actor)return {};
+    const auto wanted=record->second.first;
+    auto node=mem_read32(0x802DC220u); // PAL r13 - 0x6080, active casings.
+    for(unsigned i=0;i<32 && readable(node,0x2C);++i) {
+        if(node==wanted && mem_read32(node)==proxy)return u2f(mem_read32(node+0x1C));
+        node=mem_read32(node+0x24);
+    }
+    return {};
+}
+bool install_native_bullet_trails(){
+    const auto* entry=ssne_find_func(0x800EE020u);
+    if(!entry || mem_read32(entry->address)!=0x9421FF68u)return false;
+    if(!original_trail){original_trail=entry->func;ssne_install_hook(entry->address,trail_hook);}
+    return true;
+}
+std::optional<std::array<float,3>> native_owner_tracer_target(uint32_t proxy,uint32_t actor){
+    const auto count=std::min(4u,mem_read32(0x802DCE10u)); // PAL ephemeral tracer pool.
+    for(unsigned i=0;i<count;++i) {
+        const auto& trail=owner_tracers[i];
+        if(trail.actor==actor && trail.proxy==proxy && mem_read32(0x802D90CCu+i*4)==proxy)
+            return trail.target;
+    }
+    return {};
 }
 std::optional<std::array<float,12>> replica_bullet_trail_view(uint32_t proxy){
     const auto it=replica_trail_views.find(proxy);if(it==replica_trail_views.end() || it->second.owner!=unsigned(netplay_local_player()) || !readable(proxy,0x38) || mem_read32(proxy+4)!=it->second.matrix || !readable(it->second.matrix,48))return {};
@@ -1078,6 +1219,13 @@ bool play_native_energy_transition(PPCContext& context,uint32_t object,std::stri
     if(getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_COOP_TRACE_LIFETIMES"))
         log_message("[coop-energy-transition-client] object="+std::to_string(object)+" phase=2 skipped_host_damage=1 damage_calls="+std::to_string(presentation_damage_calls));
     return true;
+}
+void play_native_weapon_pickup_sound(PPCContext& context,uint32_t actor) {
+    auto sound=context;
+    sound.r[3]=0x1BAu;
+    sound.r[4]=0;
+    sound.lr=0;
+    if(!play_host_pickup_sound(sound,actor))ssne_call(sound,0x8010E7B0);
 }
 bool validate_native_feedback(const NativeFeedbackEvent& e,std::string& error) {
     for(auto v:e.values)if(!std::isfinite(v) || std::abs(v)>1000000.f){error="Invalid native feedback coordinates";return false;}

@@ -33,6 +33,7 @@ struct MovementTuning {
     // even when skates or a combo changed the regular grounded values.
     // A zero pair keeps callers that supply only the regular values valid.
     float default_ground_acceleration=0,default_ground_decay=0;
+    bool skating=false;
 };
 struct MovementContact {
     MovementPoint position{};

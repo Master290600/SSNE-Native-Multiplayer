@@ -14,8 +14,10 @@
 #include "gx_internal.h"
 #include "gx_movie.h"
 #include "gx_crosshair.h"
+#include "hand_grenade_render.h"
 #include "loading_canvas_aspect.h"
 #include "ssne/gx.h"
+#include "ssne/gx_decode_context.h"
 #include "ssne/runtime.h"
 #include "ssne/ppc_context.h"
 
@@ -221,6 +223,7 @@ void build_cfg(DrawCfg& c) {
     for (int i = 0; i < c.nind; i++)
         if (c.ind_coord[i] < c.ntex) c.need_tex |= uint8_t(1u << c.ind_coord[i]);
     custom_crosshair_apply_cfg(c);
+    apply_hand_grenade_cfg(c);
 }
 
 namespace {
@@ -719,12 +722,13 @@ void flush_tris() {
     texture_cache_trim();
 }
 
-void submit_triangle(const DrawCfg& c, const SV& v0, const SV& v1, const SV& v2) {
+void submit_triangle(const DrawCfg& c, const SV& v0, const SV& v1, const SV& v2,bool mirror) {
     float area = (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
     fs.tris++;
     if (std::fabs(area) < 1e-8f) { fs.degenerate++; return; }
     uint32_t cull = (g.bp[0x00] >> 14) & 3;
     if (dbg.nocull) cull = 0;
+    if(mirror && (cull==1 || cull==2))cull=3-cull;
     // GX: front faces are clockwise on screen (y down => positive area here).
     if (cull == 3 || (cull == 1 && area < 0) || (cull == 2 && area > 0)) { fs.culled++; return; }
     Tri t;
@@ -741,7 +745,7 @@ void submit_triangle(const DrawCfg& c, const SV& v0, const SV& v1, const SV& v2)
 }
 
 // Clip against near (z >= -w), far (z <= 0) and w > 0 in clip space; then screen-transform and queue.
-void clip_and_submit(const DrawCfg& c, const Vtx* in) {
+void clip_and_submit(const DrawCfg& c, const Vtx* in,bool mirror) {
     Vtx poly_a[12], poly_b[12];
     int n = 3;
     for (int i = 0; i < 3; i++) poly_a[i] = in[i];
@@ -780,6 +784,7 @@ void clip_and_submit(const DrawCfg& c, const Vtx* in) {
     if (n < 3) { fs.clipped_away++; return; }
 
     float sx = xfr_f(0x1A), sy = xfr_f(0x1B), sz = xfr_f(0x1C), ox = xfr_f(0x1D), oy = xfr_f(0x1E), oz = xfr_f(0x1F);
+    if(mirror)sx=-sx;
     SV sv[12];
     for (int i = 0; i < n; i++) {
         const Vtx& v = poly[i];
@@ -794,7 +799,7 @@ void clip_and_submit(const DrawCfg& c, const Vtx* in) {
         for (int tt = 0; tt < c.ntex; tt++)
             for (int k = 0; k < 3; k++) s.tex[tt][k] = v.tex[tt][k] * iw;
     }
-    for (int i = 1; i + 1 < n; i++) submit_triangle(c, sv[0], sv[i], sv[i + 1]);
+    for (int i = 1; i + 1 < n; i++) submit_triangle(c, sv[0], sv[i], sv[i + 1],mirror);
 }
 
 } // namespace
@@ -946,6 +951,9 @@ void draw_prims(uint8_t prim, const std::vector<Vtx>& v_in) {
     if (dbg.nodraw) return;
     g_cfgs.push_back(build_cfg());
     DrawCfg& c = g_cfgs.back();
+    const bool mirror=!(g.xf_reg[0x26]&1) && fitted_canvas<=1.f &&
+        !frontend_presenting() && !netplay_render_gui_camera() && gx_mirror_world();
+    if(mirror)reflect_world_scissor(xfr_f(0x1D)-342.f-c.xoff,c.scissor_x0,c.scissor_x1);
     if (fitted_canvas > 1.f) {
         const auto center_x = [fitted_canvas](float x) { return EFB_W*.5f + (x - EFB_W*.5f) / fitted_canvas; };
         if (!(g.xf_reg[0x26] & 1)) {
@@ -992,7 +1000,7 @@ void draw_prims(uint8_t prim, const std::vector<Vtx>& v_in) {
         fprintf(stdout, "\n");
     }
     Vtx tri[3];
-    auto emit = [&](size_t a, size_t b, size_t cc) { tri[0] = v[a]; tri[1] = v[b]; tri[2] = v[cc]; clip_and_submit(c, tri); };
+    auto emit = [&](size_t a, size_t b, size_t cc) { tri[0] = v[a]; tri[1] = v[b]; tri[2] = v[cc]; clip_and_submit(c,tri,mirror); };
     size_t n = v.size();
     switch (prim) {
     case PRIM_QUADS: case PRIM_QUADS2:

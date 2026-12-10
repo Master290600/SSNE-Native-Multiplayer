@@ -410,13 +410,15 @@ float refresh_state(std::size_t count, Read position) {
     const bool canvas_fitted = canvas_factor > 1.f;
     const bool netricsa = !perspective && netricsa_canvas();
     const auto texture_flags=uint8_t((netricsa?1u:0u)|(perspective && !ui?gx_rocket_ammo_mode()<<1:0u));
-    if (R->state.perspective != perspective || R->state.local_ui != ui ||
+    const bool mirror=perspective && !ui && !canvas_fitted && gx_mirror_world();
+    if ((R->state.vp[0]<0.f) != mirror || R->state.perspective != perspective || R->state.local_ui != ui ||
         R->state.canvas_fitted != canvas_fitted || R->state.texture_flags != texture_flags)
         g_cfg_dirty = true;
     GpuState& st = R->state;
     if (g_cfg_dirty) {
         build_cfg(st.cfg);  // clears cfg (padding included); vp and cull follow it without padding
         for (int i = 0; i < 6; i++) st.vp[i] = xfr_f(0x1A + i);
+        if(mirror)st.vp[0]=-st.vp[0];
         st.cull = (g.bp[0x00] >> 14) & 3;
         st.perspective = perspective;
         st.local_ui = ui;
@@ -436,6 +438,7 @@ float refresh_state(std::size_t count, Read position) {
         fresh.texture_flags = texture_flags;
         build_cfg(fresh.cfg);
         for (int i = 0; i < 6; i++) fresh.vp[i] = xfr_f(0x1A + i);
+        if(mirror)fresh.vp[0]=-fresh.vp[0];
         fresh.cull = (g.bp[0x00] >> 14) & 3;
         if (memcmp(&fresh, &st, offsetof(GpuState, vcfg)) && bad++ < 10)
             fprintf(stderr, "[gpu] stale draw state (draw %llu)\n", (unsigned long long)checked);
@@ -516,6 +519,22 @@ void add_indices(GpuFrame& f, uint8_t prim, size_t n, uint32_t tris, uint32_t ba
 }
 
 } // namespace
+
+void gpu_record_wide_angle(float tan_half_horizontal,float strength) {
+    const auto hw=std::abs(xfr_f(0x1A)), hh=std::abs(xfr_f(0x1B));
+    const auto cx=xfr_f(0x1D)-342.f, cy=xfr_f(0x1E)-342.f;
+    if(!(hw>=1.f && hw<=EFB_W && hh>=1.f && hh<=EFB_H &&
+         cx>=0.f && cx<=EFB_W && cy>=0.f && cy<=EFB_H))return;
+    GpuCmd cmd{};
+    cmd.type=GpuCmd::WIDE_ANGLE;
+    cmd.x=std::clamp(int(std::lround(cx-hw)),0,EFB_W);
+    cmd.y=std::clamp(int(std::lround(cy-hh)),0,EFB_H);
+    cmd.w=std::min(EFB_W,int(std::lround(cx+hw)))-cmd.x;
+    cmd.h=std::min(EFB_H,int(std::lround(cy+hh)))-cmd.y;
+    cmd.wide_angle_tan_half_x=tan_half_horizontal;
+    cmd.wide_angle_strength=strength;
+    if(cmd.w>1 && cmd.h>1)push_cmd(cmd);
+}
 
 // Mode 0: vertices transformed and lit on the CPU.
 void gpu_record_draw(uint8_t prim, const std::vector<Vtx>& v) {

@@ -2,6 +2,7 @@
 #include <type_traits>
 #include <utility>
 #include "native_session.h"
+#include "combat_hud_mission.h"
 #include "custom_levels_runtime.h"
 #include "custom_map_session.h"
 #include "native_boss_hud_mission.h"
@@ -24,6 +25,7 @@
 #include "ssne/native_entity.h"
 #include "ssne/replica_simulation.h"
 #include "ssne/runtime.h"
+#include "ssne/native_weapon_wheel.h"
 #include "ssne/weapon_groups.h"
 #include "ssne/gx_gpu.h"
 #include "ssne/gx.h"
@@ -664,6 +666,7 @@ void NativeSession::tick(PPCContext& ctx,uint64_t tick) {
         update_afk_controls(ctx,tick,controls);
         for(unsigned slot=0;slot<capacity_;++slot) {
             const auto actor=mem_read32(ssne::native_party_registry()+slot*4);const bool waiting=ssne::native_party_spawn_waiting(actor);
+            ssne::set_hand_grenade_owner(slot,controls[slot].id.generation);
             // AFK owns gameplay, while the human retains the local native UI.
             // Include the opening Start edge before Pause becomes visible.
             const bool host_afk_ui=slot==0 && (controls[slot].afk || controls[slot].spectator) && (ssne::local_pause_menu_open() || ssne::local_information_open() || native_frontend_visible() || ssne::native_results_presenting() || (host_ui_input.pad.buttons&ssne::PAD_START));
@@ -687,6 +690,15 @@ void NativeSession::tick(PPCContext& ctx,uint64_t tick) {
             auto pad=waiting && !host_afk_ui?ssne::PadState{}:input.pad;
             if(!waiting && controls[slot].ready && !controls[slot].afk && input.weapon>=16 && input.weapon<25)
                 ssne::coop_weapon_group(slot,int(input.weapon)-16);
+            // Mouse clients send the exact wheel item with the ordinary X release.
+            // The runtime accepts this only while their original wheel is open.
+            if(slot!=0 && !waiting && controls[slot].ready && !controls[slot].afk &&
+               !controls[slot].spectator && !(input.pad.buttons&ssne::PAD_X) &&
+               (input.weapon<12 || input.weapon==31) && !(server_->bot_mask() & (1u<<slot)))
+                ssne::queue_native_weapon_wheel_target(actor,input.weapon==31?-1:int(input.weapon));
+            if(input.hand_grenade && queued_ && controls[slot].ready && !controls[slot].afk &&
+                !controls[slot].spectator && !waiting && !server_->skip_vote().cutscene)
+                ssne::request_coop_hand_grenade(slot,controls[slot].id.generation);
             if(slot==0 && env_requested("SSNE_TEST_HIDDEN") && env_requested("SSNE_COOP_TEST_ADAPTIVE_LEVEL")) {
                 const bool actor_valid=actor>=0x80000000u && actor<=ssne::guest_ram_end()-0x790u;
                 const auto requested=env_present("SSNE_COOP_TEST_ADAPTIVE_WEAPON")?unsigned(atoi(getenv("SSNE_COOP_TEST_ADAPTIVE_WEAPON"))):2u;
@@ -727,6 +739,7 @@ void NativeSession::tick(PPCContext& ctx,uint64_t tick) {
                 mem_read32(ssne::game_address(0x802DB0E0))==4 && !native_lobby_visible() && (slot!=0 || (!ssne::local_pause_menu_open() && !ssne::local_information_open())) &&
                 !ssne::native_results_presenting() && !ssne::native_cutscene_presenting() && !ssne::native_movie_presenting() &&
                 ssne::native_player_collision_radius(actor) && !mem_read32(actor+0x328) && !mem_read32(actor+0x370) && !(mem_read32(actor+0x6C4)>=0x80000000u && mem_read32(actor+0x6C4)<ssne::guest_ram_end());
+            ssne::set_sprint_held(slot,jump_gameplay && !controls[slot].afk && input.sprint);
             if(!jump_gameplay)ssne::cancel_native_jump_press(slot);
             else if(!controls[slot].afk && (input.pressed&ssne::PAD_L))ssne::queue_native_jump_press(slot);
             const bool actual_player=slot && !waiting && controls[slot].ready &&
@@ -2005,6 +2018,19 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
         static const bool move_capture=[] {const auto* value=getenv("SSNE_HOST_CAPTURE_MOVE");return !value || strcmp(value,"0");}();
         std::string content_error;if(!bind_custom_level_identity(level_,sample.mode,setup_,content_error,sample.scene==4)){report(content_error);return;}
         WorldState state;state.epoch=epoch_;state.tick=frame;state.level=level_;state.mission=setup_;state.mission["Session.GameMode"]=int64_t(sample.mode);if(!move_capture)state.entities=sample.entities;
+        if (sample.scene==4 && sample.mode>=1 && sample.mode<=4 && ssne::hand_grenades_supported()) {
+            if (ssne::coop_hand_grenades_enabled()) {
+                std::vector<int64_t> reserves(capacity_, -1);
+                for (unsigned slot=0;slot<capacity_;++slot) reserves[slot]=ssne::coop_hand_grenade_ammo(slot);
+                state.mission[hand_grenade_reserves_key]=std::move(reserves);
+            }
+            std::vector<int64_t> hand_grenade_ids;
+            for (const auto& [id,entity] : sample.entities)
+                if (entity.kind==EntityKind::Projectile && entity.definition==3 &&
+                    ssne::is_hand_grenade(native_.local_address(id)))
+                    hand_grenade_ids.push_back(std::bit_cast<int64_t>(id));
+            if (!hand_grenade_ids.empty()) state.mission["Session.HandGrenades.Projectiles"]=std::move(hand_grenade_ids);
+        }
         state.mission["Session.Motion.Time"]=std::chrono::duration<float>(std::chrono::steady_clock::now()-motion_started_).count();
         const auto mods=ssne::mod_current_options();state.mission["Session.Mods.Flags"]=int64_t(unsigned(mods.god)|(unsigned(mods.ammo)<<1)|(unsigned(mods.weapons)<<2)|(unsigned(mods.no_enemies)<<3)|(unsigned(mods.rapid_fire)<<4));state.mission["Session.Mods.FireMultiplier"]=mods.fire_multiplier;
         const auto [move_speed, jump_height] = ssne::cheat_movement_factors();
@@ -2026,6 +2052,7 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
                 }
             }
             state.mission["Session.Hitmarkers"]=std::move(values);
+            write_combat_hud(state.mission);
         }
         publish_survival(state.mission);
         publish_native_lobby_characters(state.mission);
@@ -2699,6 +2726,19 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
         }
         auto result=[&]{NativeStageTimer timing("replica_apply",log_);return replica_.apply_with_vehicles(context,state->epoch,state->entities,state->mission,keep_local_flash);}();
         if(!result.applied){report(result.error);return;}
+        {
+            std::vector<uint32_t> hand_grenades;
+            if (auto found=state->mission.find("Session.HandGrenades.Projectiles"); found!=state->mission.end())
+                if (const auto ids=std::get_if<std::vector<int64_t>>(&found->second); ids && ids->size()<=40)
+                    for (int64_t raw : *ids) {
+                        const auto id=std::bit_cast<EntityId>(raw);
+                        const auto entity=state->entities.find(id);
+                        if (entity!=state->entities.end() && entity->second.kind==EntityKind::Projectile &&
+                            entity->second.definition==3)
+                            hand_grenades.push_back(replica_.local_address(id));
+                    }
+            ssne::set_replica_hand_grenades(hand_grenades);
+        }
         for(const auto& [id,player]:state->entities){
             if(player.kind!=EntityKind::Player || player.owner.slot>=max_players)continue;
             std::string why;
@@ -2740,6 +2780,7 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
         const auto marker_values=markers!=state->mission.end()?std::get_if<std::vector<int64_t>>(&markers->second):nullptr;
         const bool has_hitmarker_counts_=marker_values && marker_values->size()==3*max_players;
         const auto own=client_->status().player;
+        read_combat_hud(*state);
         if(has_hitmarker_counts_){
             const auto event=hitmarker_replica_.consume(state->epoch,own,*marker_values);
             if(event!=HitmarkerEvent::None)ssne::show_native_hitmarker(event==HitmarkerEvent::Kill);

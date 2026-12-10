@@ -285,18 +285,22 @@ void collect(PPCContext& c){
         }else box=project({r.left,r.top,r.right,r.bottom});
         add(w,box,clip);
     }
-    uint64_t geometry=surfaces;for(float value:{projection.half_width,projection.half_height,projection.xx,projection.xy,projection.xo,projection.yx,projection.yy,projection.yo})geometry=mix(geometry,f2u(value));bool active=false;
+    uint64_t geometry=surfaces;for(float value:{projection.half_width,projection.half_height,projection.xx,projection.xy,projection.xo,projection.yx,projection.yy,projection.yo})geometry=mix(geometry,f2u(value));bool active=false, main_menu=false, another_menu=false;
     for(const auto& w:widgets){
         // Native footer prompts borrow the currently focused node. Hovering a
         // different row must not turn that focus proxy into a layout transition
         // and cancel a mouse press already captured on the live row.
         if(!w.control.starts_with("footer.")){geometry=mix(mix(mix(mix(geometry,w.node),w.definition),unsigned(w.option+1)),w.allowed&&w.selectable);geometry=mix(mix(mix(geometry,w.event),w.previous_event),w.next_event);for(unsigned char ch:w.control)geometry=mix(geometry,ch);}
-        active|=w.allowed&&w.selectable;
+        if (w.allowed && w.selectable) {
+            active = true;
+            if (w.root == 0x3d) main_menu = true;
+            else another_menu = true;
+        }
     }
     std::lock_guard lock(mutex);
     if(surface_hash!=surfaces){surface_hash=surfaces;++published.surface_generation;pressed_valid=dragging=right_valid=false;hovered=0;clear_wheel();}
     if(geometry_hash!=geometry){geometry_hash=geometry;++published.geometry_generation;pressed_valid=dragging=right_valid=false;}
-    published.active=active;published.has_surface=has_surface;
+    published.active=active;published.has_surface=has_surface;published.main_menu=main_menu && !another_menu;
 }
 bool bound_event(const Widget& w,uint32_t node,unsigned event){
     const auto definition=word(node+0x1c);const auto id=half(definition+2);

@@ -582,7 +582,7 @@ struct Builder {
             role = "Key model";
           } else if (entry) {
             model_name = canonical(level.name(level.u(entry)));
-            role = "Custom object";
+            role = doc.is_hand_grenade_pickup(i) ? "Hand grenade pickup" : "Custom object";
           }
         } else {
           if (kind <= 4)

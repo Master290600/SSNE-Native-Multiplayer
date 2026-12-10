@@ -1,0 +1,71 @@
+#pragma once
+
+#include <imgui.h>
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+#include "crosshair_image.h"
+#include "game_view_geometry.h"
+#include "presentation_gl.h"
+#include "hud_digits.h"
+
+namespace port {
+
+class HandGrenadeHud {
+public:
+    void load(const std::filesystem::path& profile) {
+        CrosshairImage icon;
+        std::string error;
+        if (!load_crosshair_png(profile / "ss2-hand-grenade" / "hud.png", icon, error)) return;
+
+        texture_ = upload_hud_texture(icon.width, icon.height, icon.rgba.data());
+        top_left_ = {float(icon.visible.left) / icon.width, float(icon.visible.top) / icon.height};
+        bottom_right_ = {float(icon.visible.right) / icon.width, float(icon.visible.bottom) / icon.height};
+        aspect_ = float(icon.visible.width()) / float(icon.visible.height());
+    }
+
+    void draw(ImDrawList& draw, const GameViewRect& image, bool hud_edges, int ammo) {
+        if (ammo < 0 || !image.valid()) return;
+        const float s = image.height / 448.f;
+        const float right = image.x + (hud_edges ? image.width : .5f * (image.width + image.width / image.wide));
+        // The original ammo counter can show five digits beside its icon.
+        constexpr float distance_from_ammo_edge = 184.f;
+        const ImVec2 icon_center(right - distance_from_ammo_edge * s, image.y + image.height - 40.f * s);
+        const float icon_height = 30.f * s;
+        const float width = std::clamp(aspect_, .5f, 1.5f) * icon_height;
+        if (texture_) {
+            draw.AddImage((ImTextureID)(intptr_t(texture_)),
+                {icon_center.x - width * .5f, icon_center.y - icon_height * .5f},
+                {icon_center.x + width * .5f, icon_center.y + icon_height * .5f},
+                top_left_, bottom_right_, ammo ? IM_COL32_WHITE : IM_COL32(147, 147, 147, 212));
+        } else {
+            // Generic icon for installations without the optional original files.
+            draw.AddCircleFilled({icon_center.x, icon_center.y + 2 * s}, 8.5f * s, IM_COL32(49, 61, 43, 255));
+            draw.AddCircle({icon_center.x, icon_center.y + 2 * s}, 8.5f * s, IM_COL32(212, 199, 144, 255));
+            draw.AddRectFilled({icon_center.x - 3 * s, icon_center.y - 10 * s},
+                               {icon_center.x + 3 * s, icon_center.y - 5 * s}, IM_COL32(212, 199, 144, 255), s);
+        }
+        const float digit_scale = .60f * s;
+        const auto text = std::to_string(ammo);
+        const float right_edge = icon_center.x - width * .5f - 4.f * s;
+        digits_.draw(draw, {right_edge - HudDigits::width(text, digit_scale), icon_center.y}, text, digit_scale);
+    }
+
+    HudDigits& digits() { return digits_; }
+
+    void clear() {
+        if (texture_) gl::DeleteTextures(1, &texture_);
+        texture_ = 0;
+        digits_.clear();
+    }
+
+private:
+    GLuint texture_ = 0;
+    HudDigits digits_;
+    float aspect_ = 1.f;
+    ImVec2 top_left_{0, 0}, bottom_right_{1, 1};
+};
+
+}

@@ -1,6 +1,9 @@
 #include "recomplauncher.h"
+#include "campaign_grenades.h"
 
 #include "game_builder.h"
+#include "config.h"
+#include "updater.h"
 #include "hd_pack_install.h"
 #include "launcher_json.h"
 #include "platform.h"
@@ -11,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -91,6 +95,7 @@ bool write_marker(const fs::path& marker, const std::string& value) {
 }
 
 int finish_setup(const Layout& paths, bool ps2, bool download_hd, const char* message) {
+    campaign_grenades::install(paths.disc, paths.install);
     if (!write_marker(paths.receipt, ps2 ? "ps2" : "gamecube")) return failure("Could not save setup completion.");
     if (download_hd) {
         fs::path edition;
@@ -219,6 +224,7 @@ int play(const Layout& paths, const BuildKit& base) {
     const auto exe = selected.play_exe(project);
     if (!game_build_ready(selected, exe, error)) return failure(error + ". Run Easy Setup again.");
 
+    campaign_grenades::install(paths.disc, paths.install);
     std::vector<std::string> args{exe, "--data", disc_data, "--user-dir", utf8(paths.user)};
     std::ifstream hd_marker(paths.user / "hd-edition");
     std::string edition;
@@ -238,6 +244,11 @@ int play(const Layout& paths, const BuildKit& base) {
         }
     }
 
+    LauncherConfig config;
+    config.load(utf8(paths.install / "launcher.ini"));
+    const bool check_menu_update = config.check_updates && !std::getenv("SSNE_NO_UPDATE_CHECK");
+    if (check_menu_update) updater::append_menu_arguments(args, project, config.skip_version);
+
     const auto logs = paths.user / "logs";
     fs::create_directories(logs);
     const auto log = logs / "game-output.log";
@@ -249,6 +260,15 @@ int play(const Layout& paths, const BuildKit& base) {
     const auto cwd = selected.working_directory(project);
     auto* process = platform::spawn(args, cwd, utf8(log), error, platform::ProcessPriority::Normal);
     if (!process) return failure(error);
+    if (check_menu_update) {
+        // A release-feed outage must never hold up Play or the user's exit.
+        // The worker has no references to this process's game or profile state.
+        std::thread([project] {
+            std::string error;
+            updater::Release release;
+            updater::check_cached(project, release, error);
+        }).detach();
+    }
     // Keep RecompLauncher's process alive until game saves have been written.
     int status = 0;
     while (!platform::poll(process, status)) std::this_thread::sleep_for(std::chrono::milliseconds(100));

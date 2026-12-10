@@ -116,6 +116,10 @@ GLuint g_out_fbo = 0, g_out_tex = 0;
 int g_msaa = 1, g_msaa_max = 1;
 bool g_fxaa = false, g_smooth = false;
 GLuint g_resolve_fbo = 0, g_resolve_tex = 0;
+GLuint g_wide_angle_prog=0, g_wide_angle_fbo=0, g_wide_angle_color=0, g_wide_angle_depth=0;
+GLint g_wide_angle_rect=-1, g_wide_angle_params=-1;
+int g_wide_angle_w=0, g_wide_angle_h=0;
+WideAngleProjection g_presented_wide_angle{};
 GLuint g_fxaa_fbo = 0, g_fxaa_tex = 0, g_fxaa_prog = 0;
 GLint g_fxaa_u_rcp = -1;
 // Side fill: 4:3 frames (the menus) shrunk, blurred and darkened, for the port to show at the sides of the image.
@@ -130,6 +134,8 @@ uint64_t g_out_seq = 0;
 uint32_t g_presented_vehicle_draw = 0;
 float g_out_wide = 1.0f;
 GLuint g_vao = 0, g_vbo = 0, g_ibo = 0;
+GLsizeiptr g_vertex_capacity = 0, g_index_capacity = 0;
+bool g_mapped_stream_upload = false;
 GLuint g_white = 0;
 std::unordered_map<uint32_t, GLuint> g_samplers;  // by (min filter, mag filter, wrap s, wrap t)
 GLuint g_tmp_fbo = 0;
@@ -501,7 +507,8 @@ struct HdTexture {
     int extra_levels;
     size_t mip_bytes;
     bool a114_signed;
-    gx::hd::Image prompt_base;
+    bool repair_pal_rgb;
+    gx::hd::Image cpu_image;
 };
 std::atomic<bool> g_hd_requested{false};
 bool g_hd_enabled = false;
@@ -557,6 +564,16 @@ bool a114_asset_matches(int face, const gx::hd::Image& image) {
     gc::Sha256 digest;
     digest.update(image.rgba.data(), image.rgba.size() * sizeof(uint32_t));
     return gc::Sha256::hex(digest.finish()) == a114_sky_faces[face].rgba_sha256;
+}
+// This edition of the Elephant Gunner atlas lost diffuse RGB in its
+// low-alpha regions. PAL uses that alpha as material data, not coverage.
+constexpr std::string_view elephant_key = "gx1_256x256_0c1d7e8213afbc28.tga";
+bool elephant_atlas_needs_repair(const std::string& key, const gx::hd::Image& image) {
+    if (key != elephant_key || image.w != 1024 || image.h != 1024) return false;
+    gc::Sha256 digest;
+    digest.update(image.rgba.data(), image.rgba.size() * sizeof(uint32_t));
+    return gc::Sha256::hex(digest.finish()) ==
+        "76019b552a7c9985b769e5e0d0d9f5d472c422de1b2e04800eb332ea549bc248";
 }
 int g_hd_configured_scale = -1;
 
@@ -655,6 +672,7 @@ void update_hd_pack() {
             fprintf(stderr, "[hd-textures] rejected %s\n", key.c_str());
             continue;
         }
+        const bool repair_pal_rgb = elephant_atlas_needs_repair(key, image);
         gx::hd::limit_upload_scale(image, original.w, original.h, scale);
         if (key == gx::hd::hud_crosshair_key) gx::hd::clear_pal_uzi_gutter(image.rgba, image.w);
         const GLuint texture = make_tex(image.w, image.h, RGBA8, RGBA, UNSIGNED_BYTE, image.rgba.data());
@@ -670,8 +688,8 @@ void update_hd_pack() {
         const auto bytes = gx::hd::rgba8_mip_bytes(image.w, image.h);
         const bool signed_face = a114_asset_matches(a114_dependency(key), image);
         const bool prompt_atlas = gx::hd::has_repaintable_prompts(key);
-        g_hd_textures.emplace(key, HdTexture{texture, extra, bytes, signed_face,
-                                             prompt_atlas ? std::move(image) : gx::hd::Image{}});
+        g_hd_textures.emplace(key, HdTexture{texture, extra, bytes, signed_face, repair_pal_rgb,
+            prompt_atlas || repair_pal_rgb ? std::move(image) : gx::hd::Image{}});
         mip_bytes += bytes;
         ++uploaded;
     }
@@ -729,6 +747,63 @@ GLuint upload_hd_atlas_with_prompts(const Texture& texture, gx::hd::Image image)
     return 0;
 }
 
+void repair_elephant_atlas(const Texture& stock, HdTexture& replacement) {
+    replacement.repair_pal_rgb = false;
+    auto image = std::move(replacement.cpu_image);
+    const auto channel = [](uint32_t pixel, unsigned shift) { return float((pixel >> shift) & 255); };
+    const auto weight = [](float t) {
+        t = std::clamp(t, 0.f, 1.f);
+        return t * t * (3.f - 2.f * t);
+    };
+
+    // Sample stock RGB as straight color, including texels whose material
+    // alpha is zero. Keep the HD RGB wherever that edition painted it.
+    const float scale = float(stock.w) / image.w;
+    std::vector<std::pair<int, float>> columns(image.w);
+    for (int x = 0; x < image.w; ++x) {
+        const auto src = std::clamp((x + .5f) * scale - .5f, 0.f, float(stock.w - 1));
+        columns[x] = {int(src), src - int(src)};
+    }
+    for (int y = 0; y < image.h; ++y) {
+        const auto src_y = std::clamp((y + .5f) * scale - .5f, 0.f, float(stock.h - 1));
+        const int iy = int(src_y);
+        const float fy = src_y - iy;
+        const auto* row = stock.rgba.data() + size_t(iy) * stock.w;
+        const auto* below = stock.rgba.data() + size_t(std::min(iy + 1, stock.h - 1)) * stock.w;
+        for (int x = 0; x < image.w; ++x) {
+            const auto [ix, fx] = columns[x];
+            const int right = std::min(ix + 1, stock.w - 1);
+            const auto sample = [&](unsigned shift) {
+                return std::lerp(std::lerp(channel(row[ix], shift), channel(row[right], shift), fx),
+                                 std::lerp(channel(below[ix], shift), channel(below[right], shift), fx), fy);
+            };
+            const float material = weight((80.f - sample(24)) / 64.f);
+            if (material == 0.f) continue;
+            auto& target = image.rgba[size_t(y) * image.w + x];
+            const auto luminance = [](float r, float g, float b) { return .25f*r + .60f*g + .15f*b; };
+            const std::array rgb{sample(0), sample(8), sample(16)};
+            const auto original_light = luminance(rgb[0], rgb[1], rgb[2]);
+            const auto hd_light = luminance(channel(target, 0), channel(target, 8), channel(target, 16));
+            const auto missing_color = weight((.78f - hd_light / std::max(original_light, 1.f)) * 2.f);
+            const auto amount = material * missing_color;
+            if (amount == 0.f) continue;
+            uint32_t repaired = target & 0xff000000u;
+            for (unsigned c = 0; c < rgb.size(); ++c) {
+                const auto shift = c * 8;
+                repaired |= uint32_t(std::lround(std::lerp(channel(target, shift), rgb[c], amount))) << shift;
+            }
+            target = repaired;
+        }
+    }
+
+    sc_active(0);
+    sc_texture(0, replacement.texture);
+    PixelStorei(UNPACK_ALIGNMENT, 4);
+    TexImage2D(TEXTURE_2D, 0, GLint(RGBA8), image.w, image.h, 0, RGBA, UNSIGNED_BYTE, image.rgba.data());
+    GenerateMipmap(TEXTURE_2D);
+    fprintf(stderr, "[hd-textures] restored PAL diffuse colors for Elephant Gunner\n");
+}
+
 GLuint hd_texture_for(const Texture& texture, GlTex& resident, int& max_lod, const GpuState& state) {
     if (!g_hd_enabled || !texture.pack_candidate) return 0;
     if (!resident.checked) {
@@ -750,9 +825,11 @@ GLuint hd_texture_for(const Texture& texture, GlTex& resident, int& max_lod, con
             if (const auto found = g_hd_textures.find(key);
                 key != gx::hd::netricsa_background_key && found != g_hd_textures.end() &&
                 (!found->second.a114_signed || g_hd_levels.includes(g_hd_level, key))) {
-                resident.replacement = found->second.texture;
-                if (!texture.prompt_edits.empty() && !found->second.prompt_base.rgba.empty()) {
-                    if (const auto prompts = upload_hd_atlas_with_prompts(texture, found->second.prompt_base)) {
+                auto& hd_atlas = found->second;
+                if (hd_atlas.repair_pal_rgb) repair_elephant_atlas(texture, hd_atlas);
+                resident.replacement = hd_atlas.texture;
+                if (!texture.prompt_edits.empty() && !hd_atlas.cpu_image.rgba.empty()) {
+                    if (const auto prompts = upload_hd_atlas_with_prompts(texture, hd_atlas.cpu_image)) {
                         resident.replacement = prompts;
                         resident.owns_replacement = true;
                     }
@@ -1903,6 +1980,26 @@ const char* kFillFS =
     "}\n";
 
 // FXAA (the classic "PC console" variant): blends along edges found from luma contrast, one pass at output size.
+const char* kWideAngleFS=R"GLSL(#version 330 core
+uniform sampler2D u_color, u_depth;
+uniform vec4 u_rect;   // destination origin (pixels), viewport size
+uniform vec2 u_angle;  // tan(half horizontal field), Panini distance
+out vec4 o;
+void main() {
+    vec2 ndc=2.0*(gl_FragCoord.xy-u_rect.xy)/u_rect.zw-1.0;
+    float t=u_angle.x, d=u_angle.y;
+    float edge=1.0+d*sqrt(1.0+t*t);
+    float b=ndc.x/edge;
+    float q=b*t;
+    float x=b*(1.0+d*sqrt(1.0+q*q*(1.0-d*d)))/(1.0-q*q*d*d);
+    float slope=x*t;
+    float y=ndc.y*(1.0+d*sqrt(1.0+slope*slope))/edge;
+    vec2 uv=0.5*(vec2(x,y)+1.0);
+    o=texture(u_color,uv);
+    gl_FragDepth=texture(u_depth,uv).r;
+}
+)GLSL";
+
 const char* kFxaaFS =
     "#version 330 core\n"
     "uniform sampler2D u_src;\nuniform vec2 u_rcp;\nout vec4 o;\n"
@@ -1979,16 +2076,18 @@ void apply_state(const GpuState& st) {
         sc_depth_mask(0);
     }
     // culling: GX front faces are clockwise with y down == positive area in our (row-preserving) window coords
+    const bool mirror=st.vp[0]<0.f;
     if (st.cull == 0) sc_cap(CULL_FACE, false);
     else {
         sc_cap(CULL_FACE, true);
-        sc_front(CCW);
+        sc_front(mirror?CW:CCW);
         sc_cull(st.cull == 1 ? BACK : st.cull == 2 ? FRONT : FRONT_AND_BACK);
     }
     // scissor
     sc_cap(SCISSOR_TEST, true);
     int x0 = std::max(0, c.scissor_x0), y0 = std::max(0, c.scissor_y0);
     int x1 = std::min(EFB_W - 1, c.scissor_x1), y1 = std::min(EFB_H - 1, c.scissor_y1);
+    if(mirror)gx::reflect_world_scissor(st.vp[3]-342.f-c.xoff,x0,x1);
     if (x1 < x0 || y1 < y0) sc_scissor(0, 0, 0, 0);
     else {
         int sx0 = SX(x0), sx1 = SX(x1 + 1);
@@ -2589,6 +2688,53 @@ void run_copy_tex(const GpuCmd& cmd) {
     g_stats.tex_copies++;
 }
 
+WideAngleProjection run_wide_angle(const GpuCmd& cmd) {
+    if(!g_wide_angle_prog || cmd.x<0 || cmd.y<0 || cmd.w<2 || cmd.h<2 ||
+       cmd.w>EFB_W-cmd.x || cmd.h>EFB_H-cmd.y)return {};
+    float tan_half_x=cmd.wide_angle_tan_half_x;
+    if(g_frame_local_camera) {
+        // Match the existing local authoritative world viewport correction.
+        tan_half_x*=g_wide;
+        if(fov()>0.f)tan_half_x*=std::tan(fov()*.00872664626f)/std::tan(63.f*.00872664626f);
+    }
+    const auto projection=WideAngleProjection::make(tan_half_x,cmd.wide_angle_strength);
+    if(projection.distance==0.f)return {};
+    const int x=SX(cmd.x), y=SY(cmd.y), w=SX(cmd.x+cmd.w)-x, h=SY(cmd.y+cmd.h)-y;
+    if(w!=g_wide_angle_w || h!=g_wide_angle_h) {
+        if(g_wide_angle_fbo) {
+            DeleteFramebuffers(1,&g_wide_angle_fbo);
+            sc_delete_texture(g_wide_angle_color);
+            sc_delete_texture(g_wide_angle_depth);
+        }
+        g_wide_angle_color=make_tex(w,h,RGBA8,RGBA,UNSIGNED_BYTE,nullptr,true);
+        g_wide_angle_depth=make_tex(w,h,DEPTH24_STENCIL8,DEPTH_STENCIL,UNSIGNED_INT_24_8,nullptr);
+        g_wide_angle_fbo=fbo_for(g_wide_angle_color,g_wide_angle_depth);
+        g_wide_angle_w=w;
+        g_wide_angle_h=h;
+    }
+    pass_state();
+    BindFramebuffer(READ_FRAMEBUFFER,g_efb_fbo);
+    BindFramebuffer(DRAW_FRAMEBUFFER,g_wide_angle_fbo);
+    BlitFramebuffer(x,y,x+w,y+h,0,0,w,h,COLOR_BUFFER_BIT|DEPTH_BUFFER_BIT,NEAREST);
+    BindFramebuffer(FRAMEBUFFER,g_efb_fbo);
+    Viewport(x,y,w,h);
+    sc_cap(DEPTH_TEST,true);
+    sc_depth_func(ALWAYS);
+    sc_depth_mask(1);
+    sc_program(g_wide_angle_prog);
+    const float rect[]={float(x),float(y),float(w),float(h)};
+    const float params[]={projection.tan_half_horizontal,projection.distance};
+    Uniform4fv(g_wide_angle_rect,1,rect);
+    Uniform2fv(g_wide_angle_params,1,params);
+    sc_texture(0,g_wide_angle_color);
+    sc_sampler(0,sampler_for(4,true,0,0));
+    sc_texture(1,g_wide_angle_depth);
+    sc_sampler(1,sampler_for(0,false,0,0));
+    DrawArrays(TRIANGLES,0,3);
+    Viewport(0,0,SX(EFB_W),SY(EFB_H));
+    return projection;
+}
+
 void run_copy_xfb(const GpuCmd& cmd) {
     int w = SX(cmd.x + cmd.w) - SX(cmd.x), h = SY(cmd.y + cmd.h) - SY(cmd.y);
     if (w != g_out_w || h != g_out_h) {
@@ -2701,6 +2847,25 @@ void prof_frame(const GpuFrame& f) {
     g_prof_used = 0;
 }
 
+void upload_stream(GLenum target, GLuint buffer, const void* data, GLsizeiptr size, GLsizeiptr& capacity) {
+    BindBuffer(target, buffer);
+    if (g_mapped_stream_upload) {
+        if (size == 0) return;
+        if (size > capacity) {
+            BufferData(target, size, nullptr, STREAM_DRAW);
+            capacity = size;
+        }
+        // Earlier draws may still read this buffer. Invalidate the store so the
+        // driver can provide fresh storage while those draws complete.
+        if (void* mapped = MapBufferRange(target, 0, size, MAP_WRITE_BIT | MAP_INVALIDATE_BUFFER_BIT)) {
+            std::memcpy(mapped, data, size_t(size));
+            if (UnmapBuffer(target)) return;
+        }
+        capacity = size;
+    }
+    BufferData(target, size, data, STREAM_DRAW);
+}
+
 void execute(GpuFrame& f) {
     for(auto& dependency:f.prerequisites)execute(*dependency);
     f.prerequisites.clear();
@@ -2731,10 +2896,8 @@ void execute(GpuFrame& f) {
         perf::detail::Scope upload_scope(perf::detail::VertexUpload);
         perf::detail::count(perf::detail::VertexBytes,f.vtx.size());
         perf::detail::count(perf::detail::IndexBytes,f.idx.size()*4);
-        BindBuffer(ARRAY_BUFFER, g_vbo);
-        BufferData(ARRAY_BUFFER, GLsizeiptr(f.vtx.size()), f.vtx.data(), STREAM_DRAW);
-        BindBuffer(ELEMENT_ARRAY_BUFFER, g_ibo);
-        BufferData(ELEMENT_ARRAY_BUFFER, GLsizeiptr(f.idx.size() * 4), f.idx.data(), STREAM_DRAW);
+        upload_stream(ARRAY_BUFFER, g_vbo, f.vtx.data(), GLsizeiptr(f.vtx.size()), g_vertex_capacity);
+        upload_stream(ELEMENT_ARRAY_BUFFER, g_ibo, f.idx.data(), GLsizeiptr(f.idx.size() * sizeof(uint32_t)), g_index_capacity);
     }
     sc_attrib(0, true); sc_attrib(1, true); sc_attrib(2, true);
     static const long dump_frame = getenv("SSNE_GPU_DUMP_FRAME") ? atol(getenv("SSNE_GPU_DUMP_FRAME")) : -1;
@@ -2749,6 +2912,7 @@ void execute(GpuFrame& f) {
         if (g_dump_log) fprintf(g_dump_log, "frame %llu, scale %d, %zu commands, renderer %s\n", (unsigned long long)g_frame_no, g_scale,
                                 f.cmds.size(), g_info.c_str());
     }
+    WideAngleProjection full_view_projection{};
     for (const GpuCmd& c : f.cmds) {
         if (g_dumping && g_dump_log) {
             if (c.type == GpuCmd::DRAW) {
@@ -2784,7 +2948,7 @@ void execute(GpuFrame& f) {
                     }
             } else {
                 fprintf(g_dump_log, "%s rect=%d,%d %dx%d color=%08X z=%06X cu/au/zu=%d%d%d half=%d copy_id=%llu out=%dx%d\n",
-                        c.type == GpuCmd::CLEAR ? "CLEAR" : c.type == GpuCmd::COPY_TEX ? "COPY_TEX" : "COPY_XFB", c.x, c.y, c.w, c.h,
+                        c.type == GpuCmd::CLEAR ? "CLEAR" : c.type == GpuCmd::COPY_TEX ? "COPY_TEX" : c.type == GpuCmd::WIDE_ANGLE ? "WIDE_ANGLE" : "COPY_XFB", c.x, c.y, c.w, c.h,
                         c.color, c.z, c.cu, c.au, c.zu, c.half, (unsigned long long)c.copy_id, c.out_w, c.out_h);
                 efb_color_for_read(0, 0, SX(EFB_W), SY(EFB_H));
                 dump_fbo(g_msaa > 1 ? g_resolve_fbo : g_efb_fbo, SX(EFB_W), SY(EFB_H), c.type == GpuCmd::CLEAR ? "efb_before_clear" : "efb_before_copy");
@@ -2803,7 +2967,13 @@ void execute(GpuFrame& f) {
             run_copy_tex(c);
             if (g_dumping) { auto& ct = g_copies[c.copy_id].rt; dump_fbo(ct.fbo, ct.w, ct.h, "copy_texture"); BindFramebuffer(FRAMEBUFFER, g_efb_fbo); }
             break;
+        case GpuCmd::WIDE_ANGLE: {
+            const auto applied=run_wide_angle(c);
+            if(c.w>=EFB_W-2 && c.h>=400)full_view_projection=applied;
+            break;
+        }
         case GpuCmd::COPY_XFB:
+            g_presented_wide_angle=full_view_projection;
             run_copy_xfb(c);
             movie_presentation::displayed_gpu = f.movie;
             if (g_dumping) { dump_fbo(g_out_fbo, g_out_w, g_out_h, "output"); BindFramebuffer(FRAMEBUFFER, g_efb_fbo); }
@@ -2873,9 +3043,21 @@ bool gpu_renderer_init(void* (*getproc)(const char*), int scale, std::string& er
     GenVertexArrays(1, &g_vao);
     GenBuffers(1, &g_vbo);
     GenBuffers(1, &g_ibo);
+    g_vertex_capacity = g_index_capacity = 0;
+    const char* upload = std::getenv("SSNE_GPU_STREAM_UPLOAD");
+    g_mapped_stream_upload = MapBufferRange && UnmapBuffer && (!upload || std::strcmp(upload, "legacy") != 0);
+    log_message(g_mapped_stream_upload ? "[gpu] stream upload: mapped" : "[gpu] stream upload: legacy");
     uint32_t white = 0xFFFFFFFFu;
     g_white = make_tex(1, 1, RGBA8, RGBA, UNSIGNED_BYTE, &white);
     g_copy_prog = link(kFullscreenVS, kCopyFS);
+    g_wide_angle_prog=link(kFullscreenVS,kWideAngleFS);
+    if(g_wide_angle_prog) {
+        UseProgram(g_wide_angle_prog);
+        Uniform1i(GetUniformLocation(g_wide_angle_prog,"u_color"),0);
+        Uniform1i(GetUniformLocation(g_wide_angle_prog,"u_depth"),1);
+        g_wide_angle_rect=GetUniformLocation(g_wide_angle_prog,"u_rect");
+        g_wide_angle_params=GetUniformLocation(g_wide_angle_prog,"u_angle");
+    }
     g_fxaa_prog = link(kFullscreenVS, kFxaaFS);
     {
         char fs[1024];
@@ -3019,6 +3201,7 @@ void gpu_renderer_set_native(int display_h) {
 int gpu_renderer_scale() { return g_native_h > 0 ? std::max(1, int(std::lround(g_native_h / 448.0))) : g_scale; }
 int gpu_renderer_native() { return g_native_h; }
 
+WideAngleProjection gpu_renderer_wide_angle(){return g_presented_wide_angle;}
 void gpu_renderer_set_widescreen(float) {}  // per frame now (GpuFrame::wide)
 
 GpuOutput gpu_renderer_output() {

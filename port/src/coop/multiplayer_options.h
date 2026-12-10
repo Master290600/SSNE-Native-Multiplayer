@@ -11,7 +11,11 @@ struct MultiplayerOptions {
     std::string host_name; // Native Latin-1, empty means the host's player name.
     std::string pin="123456";
     bool use_password=false; // Require the PIN instead of issuing LAN join tickets.
+    bool hand_grenades=true;
     unsigned skin=255; // 255 follows the selected profile; runtime checks the installed catalog.
+    bool sprint=false; // Gameplay extra; existing sessions remain at original movement speed.
+    bool mirrored_levels=false; // Opt-in world presentation; older option files stay unmirrored.
+    bool regeneration=false;
 };
 inline bool valid_multiplayer_options(const MultiplayerOptions& o){
     const auto valid_label=[](const std::string& value,unsigned limit){

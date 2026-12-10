@@ -68,6 +68,8 @@ public:
   bool can_duplicate(size_t) const;
   bool can_erase(size_t) const;
   size_t duplicate(size_t, std::array<float, 3>, bool place_active = true);
+  size_t add_hand_grenade_pickup(std::array<float, 3>);
+  bool is_hand_grenade_pickup(size_t) const;
   void erase(size_t);
   size_t import_object(const Document &, size_t, std::array<float, 3>);
   uint64_t structure_revision() const { return structure_revision_; }
@@ -114,6 +116,8 @@ public:
   size_t edited_objects() const;
   std::vector<uint8_t> export_bytes() const;
   void write_copy(const std::filesystem::path &) const;
+  void save_campaign(const std::filesystem::path &data,
+                     const std::filesystem::path &install, const std::string &level);
   const std::filesystem::path &source() const { return source_; }
   std::string source_hash() const;
   const std::vector<uint8_t> &payload() const { return data_; }
@@ -143,6 +147,7 @@ private:
     bool structural = false;
   };
   std::filesystem::path source_;
+  std::string campaign_disk_hash_;
   std::vector<uint8_t> file_, base_, data_, saved_;
   std::vector<Object> objects_;
   std::vector<Change> undo_, redo_;

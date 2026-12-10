@@ -641,6 +641,55 @@ size_t Document::duplicate(size_t index, std::array<float, 3> position,
                             [&](auto &o) { return o.offset == added; });
   return size_t(found - objects_.begin());
 }
+namespace {
+// A native custom treasure descriptor stores a model-name pointer and a score word.
+// The runtime recognizes HGRN and uses the hand-grenade inventory in place of score.
+constexpr uint32_t hand_grenade_descriptor = 3215;
+constexpr uint32_t custom_treasure_kind = 54;
+constexpr uint32_t hand_grenade_marker = 0x4847524Eu;
+} // namespace
+
+bool Document::is_hand_grenade_pickup(size_t index) const {
+  if (index >= objects_.size() || objects_[index].type != hand_grenade_descriptor)
+    return false;
+  const auto config = u(data_, objects_[index].offset + 16);
+  if (!config || uint64_t(config) + 48 > data_.size() ||
+      u(data_, config) != custom_treasure_kind || !relocations_.contains(config + 44))
+    return false;
+  const auto metadata = u(data_, config + 44);
+  return uint64_t(metadata) + 8 <= data_.size() &&
+         relocations_.contains(metadata) && u(data_, metadata + 4) == hand_grenade_marker;
+}
+
+size_t Document::add_hand_grenade_pickup(std::array<float, 3> position) {
+  need(objects_.size() < 10000, "Editable object limit reached");
+  for (auto coordinate : position)
+    need(std::isfinite(coordinate) && std::abs(coordinate) <= 1e6f,
+         "Invalid placement coordinate");
+  uint32_t added = 0;
+  transaction([&] {
+    const auto transform = append_zero(48);
+    const auto config = append_zero(0x40);
+    const auto metadata = append_zero(8);
+    put(transform, {1, 0, 0, position[0], 0, 1, 0, position[1], 0, 0, 1, position[2]});
+    write_word(data_, config, custom_treasure_kind);
+    write_word(data_, config + 8, 0xFFFFFFFFu);
+    pointer(config + 44, metadata);
+    write_word(data_, config + 48, 0xFFFFFFFFu);
+    write_word(data_, config + 52, std::bit_cast<uint32_t>(1.f));
+    pointer(metadata, append_string("ordnance/grenadenormal"));
+    write_word(data_, metadata + 4, hand_grenade_marker);
+    added = append_entity(hand_grenade_descriptor, "Hand Grenade Pickup_",
+                          transform, config);
+    write_word(data_, added + 24, 0xFFFFFF8Fu);
+    rebuild_objects();
+  }, true);
+  auto found = std::find_if(objects_.begin(), objects_.end(),
+                            [&](const auto &object) { return object.offset == added; });
+  need(found != objects_.end(), "New hand grenade pickup was not linked");
+  return size_t(found - objects_.begin());
+}
+
 void Document::erase(size_t index) {
   need(can_erase(index),
        "This is the last player start, a referenced enemy "

@@ -38,7 +38,7 @@ int main(){try{
     require(clock.logical(0x100000005ull)==7&&clock.logical(0x100000009ull)==11,"Loaded prefix offset clock incorrect");
     for(unsigned bits=0;bits<512;++bits){
         GxDecodeChoice value;
-        const bool valid=bits==0||((bits&32)&&bits<192);
+        const bool valid=bits==0||((bits&32)&&((bits&255u)<192));
         require(gx_decode_choice_from_bits(bits,value)==valid,"Context bit validation incorrect");
         if(valid)require(gx_decode_choice_bits(value)==bits,"Context bit roundtrip changed flags");
     }

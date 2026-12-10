@@ -1,4 +1,5 @@
 #include "updater.h"
+#include "update_menu_status.h"
 
 #include <algorithm>
 #include <array>
@@ -124,7 +125,8 @@ bool is_newer_version(const std::string& candidate, const std::string& installed
 
 bool check(Release& r, std::string& error) {
     const char* url = getenv("SSNE_UPDATE_URL");  // testing: another release feed
-    fs::path tmp = fs::temp_directory_path() / "ssne-native-latest.json";
+    const auto request = std::chrono::steady_clock::now().time_since_epoch().count();
+    fs::path tmp = fs::temp_directory_path() / ("ssne-native-latest-" + std::to_string(request) + ".json");
     if (!platform::download(url ? url : kLatestUrl, S(tmp), nullptr, error)) return false;
     std::ifstream in(tmp, std::ios::binary);
     std::string js((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -146,6 +148,57 @@ bool check(Release& r, std::string& error) {
         }
     }
     return false;  // no package for this OS
+}
+
+bool check_cached(const std::string& base_dir, Release& r, std::string& error) {
+    namespace menu = launcher::update_menu;
+    error.clear();
+    r = {};
+    const auto cache = P(base_dir) / menu::cache_name;
+    const auto cached = menu::read(cache);
+    const auto recover = [&] {
+        constexpr std::string_view official_asset =
+            "https://github.com/" SSNE_UPDATE_REPOSITORY "/releases/download/";
+        if (!cached || cached->installed != current_version() ||
+            !is_newer_version(cached->available, current_version()) ||
+            !cached->asset_url.starts_with(official_asset) || !cached->asset_name.ends_with(kAssetSuffix))
+            return false;
+        if (!cached->asset_url.ends_with("/" + cached->asset_name) ||
+            cached->asset_name.find_first_of("/\\") != std::string::npos) return false;
+        r = {cached->available, cached->asset_url, cached->asset_name};
+        return true;
+    };
+    std::error_code file_error;
+    const auto mtime = fs::last_write_time(cache, file_error);
+    if (!getenv("SSNE_UPDATE_URL") && cached && cached->installed == current_version() && !file_error) {
+        const auto age = fs::file_time_type::clock::now() - mtime;
+        if (age >= fs::file_time_type::duration::zero() && age < std::chrono::hours(6))
+            return recover();
+    }
+    const platform::ExclusiveFileLock lock(P(base_dir) / "menu-update-status.lock");
+    if (!lock) return recover();
+    const bool newer = check(r, error);
+    if (!error.empty()) return recover();
+
+    // Publish a complete snapshot including the negative case. The in-game
+    // reader can keep displaying a previously verified offer during an update.
+    const auto pending = P(base_dir) / "menu-update-status.pending";
+    std::ofstream out(pending, std::ios::trunc);
+    out << menu::format << '\n' << current_version() << '\n'
+        << (newer ? r.version : std::string{}) << '\n'
+        << (newer ? r.asset_url : std::string{}) << '\n'
+        << (newer ? r.asset_name : std::string{}) << '\n';
+    out.close();
+    if (out) fs::rename(pending, cache, file_error);
+    if (file_error) fs::remove(pending, file_error);
+    return newer;
+}
+
+void append_menu_arguments(std::vector<std::string>& args, const std::string& base_dir,
+                           const std::string& skip_version) {
+    if (getenv("SSNE_NO_UPDATE_CHECK")) return;
+    args.insert(args.end(), {"--menu-update", S(P(base_dir) / launcher::update_menu::cache_name),
+                            current_version(), SSNE_UPDATE_REPOSITORY, skip_version});
 }
 
 bool validate_package(const std::string& base_dir, const std::string& incoming_dir, std::string& error) {

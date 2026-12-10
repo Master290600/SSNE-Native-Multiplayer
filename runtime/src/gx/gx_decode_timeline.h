@@ -81,11 +81,11 @@ struct GxDecodeOffsetClock {
 };
 inline uint32_t gx_decode_choice_bits(const GxDecodeChoice& choice){
     if(!choice.marked)return 0;
-    return 32u|(choice.context.discard?1u:0u)|(choice.context.local?2u:0u)|(choice.context.ui?4u:0u)|(choice.context.gui_camera?8u:0u)|(choice.context.frontend?16u:0u)|(uint32_t(choice.context.rocket_ammo_mode)<<6);
+    return 32u|(choice.context.discard?1u:0u)|(choice.context.local?2u:0u)|(choice.context.ui?4u:0u)|(choice.context.gui_camera?8u:0u)|(choice.context.frontend?16u:0u)|(uint32_t(choice.context.rocket_ammo_mode)<<6)|(choice.context.mirror_world?256u:0u);
 }
 inline bool gx_decode_choice_from_bits(uint32_t bits,GxDecodeChoice& choice){
-    if(bits&~255u || (!(bits&32u)&&bits) || (bits>>6)>2)return false;
-    choice.marked=(bits&32u)!=0;choice.context={(bits&1u)!=0,(bits&2u)!=0,(bits&4u)!=0,(bits&8u)!=0,(bits&16u)!=0,uint8_t(bits>>6)};return true;
+    if(bits&~511u || (!(bits&32u)&&bits) || ((bits>>6)&3u)>2)return false;
+    choice.marked=(bits&32u)!=0;choice.context={(bits&1u)!=0,(bits&2u)!=0,(bits&4u)!=0,(bits&8u)!=0,(bits&16u)!=0,uint8_t((bits>>6)&3u),(bits&256u)!=0};return true;
 }
 inline bool valid_gx_decode_pending_state(const std::vector<GxDecodeChange>& changes,uint64_t pending_bytes){
     if(changes.empty()||changes.size()>2||changes[0].offset!=0)return false;

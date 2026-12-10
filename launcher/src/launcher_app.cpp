@@ -18,6 +18,7 @@
 #include "gc/disc.h"
 #include "platform.h"
 #include "recomplauncher.h"
+#include "campaign_grenades.h"
 #include "desktop_shortcut.h"
 #include "theme.h"
 
@@ -114,7 +115,7 @@ LauncherApp::LauncherApp(bool updated) {
     if (cfg_.check_updates && !managed && !getenv("SSNE_NO_UPDATE_CHECK"))
         update_check_ = std::thread([this] {
             std::string err;
-            if (updater::check(update_, err)) update_found_ = true;
+            if (updater::check_cached(base_dir_, update_, err)) update_found_ = true;
         });
 }
 
@@ -305,6 +306,14 @@ void LauncherApp::start_install(bool auto_launch) {
                     }, cancel_, err);
             }
         }
+        if (ok && !cancel_ && selected.target == BuildTarget::NativeMultiplayer) {
+            try {
+                campaign_grenades::install(fs::u8path(data_dir_), fs::u8path(base_dir_));
+            } catch (const std::exception& error) {
+                err = error.what();
+                ok = false;
+            }
+        }
         std::string shortcut_error;
 #ifdef _WIN32
         if (ok && shortcut) shortcut_for(selected, base_dir_, shortcut_error);
@@ -382,6 +391,7 @@ void LauncherApp::launch_game() {
     }
     std::string exe = playable_executable(kit_, base_dir_);
     std::vector<std::string> args{"--data", data_dir_};
+    if (cfg_.check_updates) updater::append_menu_arguments(args, base_dir_, cfg_.skip_version);
     if (kit_.target == BuildTarget::NativeMultiplayer && hd_available() && cfg_.game_id == "G3BP9G" &&
         cfg_.include_hd_textures && has_hd_edition()) {
         args.insert(args.end(), {"--hd-remaster", cfg_.hd_edition});
@@ -396,6 +406,7 @@ void LauncherApp::launch_game() {
         {std::lock_guard<std::mutex> lock(mu_);build_step_="Preparing custom levels";message_.clear();}
         worker_=std::thread([this,exe,args=std::move(args),data,base,cwd,close]() mutable {
             try {
+                campaign_grenades::install(fs::u8path(data), fs::u8path(base));
                 args.insert(args.end(),{"--custom-downloads",base+"/DownloadedCustomLevels"});
                 const auto catalog=gc::custom::scan(fs::u8path(base)/"CustomLevels");
                 if (!catalog.levels.empty()) {

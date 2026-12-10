@@ -1,4 +1,4 @@
-SSNE-RECOOP-Native 1.2.8.8 · Multiplayer-Build 269 · Windows x64
+SSNE-RECOOP-Native 1.2.8.9 · Multiplayer-Build 269 · Windows x64
 
 Spiel installieren
 
@@ -15,7 +15,11 @@ Die Windows-PAL-Fassung verwendet standardmäßig OpenGL. Öffne im Spiel mit F1
 
 Eine vorhandene Installation aktualisieren
 
-Schließe das Spiel und öffne den Launcher. Bestätige das angebotene Update auf 1.2.8.8. Der Launcher startet dabei neu. Wähle „Update Game“, falls der Launcher anschließend zum Neubau auffordert. In RecompLauncher kannst du Easy Setup erneut starten. Deine Spielstände und Einstellungen bleiben dabei erhalten. Dieser Build verwendet Multiplayer-Protokoll 72. Aktualisiere alle Teilnehmer einer Online-Runde auf dieselbe Version.
+Schließe das Spiel und öffne den Launcher. Bestätige das angebotene Update auf 1.2.8.9. Der Launcher startet dabei neu. Wähle „Update Game“, falls der Launcher anschließend zum Neubau auffordert. In RecompLauncher kannst du Easy Setup erneut starten. Deine Spielstände und Einstellungen bleiben dabei erhalten. Dieser Build verwendet Multiplayer-Protokoll 72. Aktualisiere alle Teilnehmer einer Online-Runde auf dieselbe Version.
+
+Granaten-Pickups
+
+Beim Setup werden 300 Handgranaten-Pickups in 38 lokal entpackte PAL-Kampagnenkarten eingetragen. Der Launcher sichert die Karten vor der Änderung. Nutze unter Gameplay Extras die Option für Handgranaten.
 
 Extended-Kampagne
 

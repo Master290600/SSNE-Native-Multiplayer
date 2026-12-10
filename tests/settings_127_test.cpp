@@ -17,7 +17,8 @@ int main() try {
     using port::Bind;using port::MultiplayerBindConflict;
     require(!original.team_hud,"Team HUD must be opt-in");
     require(original.multiplayer[port::MP_CHAT][0]==Bind::key(SDL_SCANCODE_T),"Chat default changed");
-    require(original.multiplayer[port::MP_PING][0]==Bind::key(SDL_SCANCODE_G) && original.multiplayer[port::MP_PING][1]==Bind::mouse(SDL_BUTTON_MIDDLE),"Ping defaults changed");
+    require(original.kb[port::ACT_HAND_GRENADE][0]==Bind::key(SDL_SCANCODE_G),"The hand grenade must default to G");
+    require(original.multiplayer[port::MP_PING][0]==Bind{} && original.multiplayer[port::MP_PING][1]==Bind::mouse(SDL_BUTTON_MIDDLE),"Ping must keep its middle-mouse shortcut");
     require(original.multiplayer[port::MP_ROSTER][0]==Bind::key(SDL_SCANCODE_H),"Roster default changed");
     require(original.multiplayer[port::MP_AFK][0].type==Bind::NONE && original.multiplayer[port::MP_AFK][1].type==Bind::NONE,"AFK must remain unbound by default");
     original.team_hud=true;
@@ -76,6 +77,16 @@ int main() try {
     require(port::save_settings(unsupported,path),"Cannot save explicitly unbound shortcuts");
     port::Settings unbound;require(port::load_settings(unbound,path),"Cannot reload unbound shortcuts");
     for(const auto& slots:unbound.multiplayer)for(const auto& binding:slots)require(binding.type==Bind::NONE,"Explicitly unbound shortcut reverted to a default");
+    std::ofstream(path)<<"settings_version=8\nmp.ping=key:G, mouse:2\n";
+    port::Settings old_ping;require(port::load_settings(old_ping,path),"Old ping fixture rejected");
+    require(old_ping.kb[port::ACT_HAND_GRENADE][0]==Bind::key(SDL_SCANCODE_G) &&
+        old_ping.multiplayer[port::MP_PING][0]==Bind{} &&
+        old_ping.multiplayer[port::MP_PING][1]==Bind::mouse(SDL_BUTTON_MIDDLE),
+        "The old default G ping must transfer to the hand grenade");
+    std::ofstream(path)<<"settings_version=8\nkb.look_up=key:G, none, none\n";
+    port::Settings custom_key;require(port::load_settings(custom_key,path),"Custom binding fixture rejected");
+    require(custom_key.kb[port::ACT_LOOK_UP][0]==Bind::key(SDL_SCANCODE_G) &&
+        custom_key.kb[port::ACT_HAND_GRENADE][0]==Bind{},"New default stole a custom G binding");
     port::Settings reset;reset.team_hud=true;reset.kb[port::ACT_MOVE_UP][0]={};
     require(port::assign_multiplayer_bind(reset,port::MP_AFK,0,Bind::key(SDL_SCANCODE_W)),"Freed gameplay key unavailable");
     reset.reset_keyboard();

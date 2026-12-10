@@ -85,6 +85,8 @@ private:
   void open_level();
   void open_project();
   void save();
+  void save_in_campaign();
+  bool campaign_open_ = false;
   void test(bool survival = false, bool logic = false);
   void wave_properties();
   void logic_properties();

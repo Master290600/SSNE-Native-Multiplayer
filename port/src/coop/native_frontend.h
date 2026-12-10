@@ -4,6 +4,7 @@
 #include "frontend_text.h"
 #include "lan_discovery.h"
 #include "multiplayer_options.h"
+#include "profile_gameplay_extras.h"
 #include <functional>
 #include <vector>
 #include <string>
@@ -47,6 +48,7 @@ struct NativeFrontendServices {
     std::function<void()> copy_lobby_invitation;
     std::function<unsigned(int,unsigned)> bot; // action: count=0, add=1, remove=-1
     std::function<void(PPCContext&)> initialized;
+    std::function<void()> entering_singleplayer;
     std::function<void()> request_quit;
 };
 // Set once after loading host settings and before starting the guest thread.
@@ -60,6 +62,11 @@ bool native_frontend_startup_ready();
 void configure_native_frontend(NativeFrontendServices);
 // Guest frame thread only, just like session start and the native widgets.
 MultiplayerOptions native_frontend_options();
+// Guest thread, after native GameSetup has selected a real single-player profile.
+bool native_profile_hand_grenades_enabled();
+bool native_profile_sprint_enabled();
+bool native_profile_mirrored_levels_enabled();
+profile_gameplay_extras::Settings native_profile_rules();
 void install_native_frontend();
 void native_frontend_frame(PPCContext&);
 void native_frontend_prepare_results_close(PPCContext&);

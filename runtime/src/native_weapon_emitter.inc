@@ -5,6 +5,45 @@ uint64_t emitter_sequence=0;
 std::array<PPCFunc,3> original_emitters{};
 constexpr std::array<uint32_t,3> emitter_factories{0x800D902Cu,0x800D9490u,0x800D94E8u};
 constexpr std::array<unsigned,17> emitter_offsets{4,8,12,16,20,24,28,32,36,40,44,48,64,68,72,76,80};
+// The PAL weapon creates an owner/world pair on every simulation step.
+// Keep original collisions on all steps, but draw at the retail cadence.
+struct GasCadence {
+    uint32_t gun=0,mode=0;
+    double until_sample=0.;
+    std::chrono::steady_clock::time_point last_step{};
+    bool world_sample_pending=false,visible=true;
+};
+std::array<GasCadence,8> gas_cadence{};
+
+bool retain_gas_visual(PPCContext& context,uint32_t actor,uint32_t gun,unsigned mode,bool owner) {
+    const auto mask=mem_read32(actor+0x16C);
+    if (!std::has_single_bit(mask) || mask>0x80) return true;
+    auto& cadence=gas_cadence[std::countr_zero(mask)];
+    const double dt=context.ps0[30]; // 80054C00 copies its elapsed seconds from f2 to f30.
+    if (!(dt>0. && dt<=.1)) return true;
+    if (owner && cadence.world_sample_pending && cadence.gun==gun && cadence.mode==mode) {
+        cadence.world_sample_pending=false;
+        return cadence.visible;
+    }
+
+    constexpr double interval=1./60.;
+    const auto now=std::chrono::steady_clock::now();
+    if (cadence.gun!=gun || cadence.mode!=mode || now-cadence.last_step>std::chrono::milliseconds(100) ||
+        dt>=interval*.97) {
+        cadence.until_sample=interval;
+        cadence.visible=true;
+    } else {
+        cadence.until_sample-=dt;
+        cadence.visible=cadence.until_sample<=0.;
+        if (cadence.visible) cadence.until_sample+=interval;
+    }
+    cadence.gun=gun;
+    cadence.mode=mode;
+    cadence.last_step=now;
+    cadence.world_sample_pending=!owner;
+    return cadence.visible;
+}
+
 bool emitter_event_valid(const NativeWeaponEmitter& e,std::string& error){
     if(e.tags[0]>2 || e.tags[1]>=12 || e.tags[3]>1 || e.tags[4]>1){error="Invalid native flame particle tags";return false;}
     for(auto value:e.values)if(!std::isfinite(value) || std::abs(value)>1000000.f){error="Invalid native flame particle value";return false;}
@@ -22,30 +61,102 @@ bool emitter_lists_valid(const PPCContext& c,std::string& error){
            emitter_list_valid(0x8028BD5C,0x8028BD60,0x14,0xC,error) &&
            emitter_list_valid(0x8028BD54,0x8028BD58,0x14,0xC,error);
 }
+// GasGun derives inherited velocity from two frame positions. Walking moves
+// in 10 ms physics steps, so dividing by a shorter frame interval alternates
+// between zero and exaggerated strafe velocity. Use the walking integrator's
+// horizontal velocity on fast frames. Original aim and vertical velocity
+// still come from the factory's inputs.
+class ScopedGasLaunchVelocity {
+    uint32_t vector_ = 0;
+    std::array<uint32_t,2> saved_{};
+public:
+    ScopedGasLaunchVelocity(const PPCContext& context, uint32_t actor, uint32_t gun) {
+        constexpr double retail_step = 1. / 60.;
+        constexpr auto influence_address = 0x801FAD98u;
+        const double seconds = context.ps0[30];
+        const auto vector = context.r[5];
+        if (!actor || !(seconds > 0. && seconds < retail_step * .97) || !readable(vector, 12) ||
+            mem_read32(influence_address) != f2u(.6f)) return;
+
+        const auto state = native_party_movement_state(actor);
+        if (!state || state->phase != 0 || !state->grounded || state->sliding ||
+            state->pending_jump) return;
+
+        std::array<float,2> corrected{};
+        for (unsigned i = 0; i < corrected.size(); ++i) {
+            const auto offset = i * 8; // horizontal X/Z
+            saved_[i] = mem_read32(vector + offset);
+            const float launch = u2f(saved_[i]);
+            const float inherited = u2f(mem_read32(gun + 0x1A4 + offset));
+            if (!std::isfinite(launch) || std::abs(launch) > 160.f ||
+                !std::isfinite(inherited) || std::abs(inherited) > 160.f) return;
+            corrected[i] = launch + .6f * (state->velocity[2 * i] - inherited);
+        }
+        vector_ = vector;
+        for (unsigned i = 0; i < corrected.size(); ++i)
+            mem_write32(vector_ + i * 8, f2u(corrected[i]));
+    }
+
+    ~ScopedGasLaunchVelocity() {
+        if (vector_)
+            for (unsigned i = 0; i < saved_.size(); ++i)
+                mem_write32(vector_ + i * 8, saved_[i]);
+    }
+    ScopedGasLaunchVelocity(const ScopedGasLaunchVelocity&) = delete;
+    ScopedGasLaunchVelocity& operator=(const ScopedGasLaunchVelocity&) = delete;
+};
+
 template<unsigned Mode>void emitter_factory_hook(PPCContext& c){
-    const bool caller=Mode==0?(c.lr==0x80054F24u || c.lr==0x80054F48u):
-                      Mode==1?(c.lr==0x80054F94u || c.lr==0x80054FB4u):
-                              (c.lr==0x80055000u || c.lr==0x80055020u);
-    bool capture=authoritative && !presenting && caller && c.r[3]<12 && readable(c.r[31],0x248);
+    constexpr std::array<uint32_t,3> owners{0x80054F48u,0x80054FB4u,0x80055020u};
+    constexpr std::array<uint32_t,3> world{0x80054F24u,0x80054F94u,0x80055000u};
+    const bool owner=c.lr==owners[Mode];
+    const auto gun=c.r[31];
+    const bool direct=!presenting && (owner || c.lr==world[Mode]) && c.r[3]<12 && readable(gun,0x248);
+    const auto actor=direct?mem_read32(gun+0x1D4):0u;
+    const bool weapon_puff=readable(actor,0x790) && mem_read32(actor+0x48)==0x802121E8u &&
+        (mem_read32(actor+0x4BC+7*24)==gun || mem_read32(actor+0x4C0+7*24)==gun);
+    const bool visible=!weapon_puff || retain_gas_visual(c,actor,gun,Mode,owner);
     NativeWeaponEmitter e;e.tags={Mode,c.r[3],c.r[7],0,0};
-    if(capture){const auto actor=mem_read32(c.r[31]+0x1D4);capture=readable(actor,0x790) && mem_read32(actor+0x48)==0x802121E8u &&
-        (mem_read32(actor+0x4BC+7*24)==c.r[31] || mem_read32(actor+0x4C0+7*24)==c.r[31]);}
-    const auto before=capture?mem_read32(c.r[13]-0x5F98):0;
-    ssne_call_original(c,emitter_factories[Mode],original_emitters[Mode]);
-    if(!capture || c.r[3]!=1 || mem_read32(c.r[13]-0x5F98)!=before+1)return;
+    const auto before=weapon_puff?mem_read32(c.r[13]-0x5F98):0;
+    // The factory reads r7 only to set the model's view mask.
+    if (!visible) c.r[7]=0;
+    {
+        const ScopedGasLaunchVelocity velocity(c,weapon_puff?actor:0,gun);
+        ssne_call_original(c,emitter_factories[Mode],original_emitters[Mode]);
+    }
+    if(!weapon_puff || c.r[3]!=1 || mem_read32(c.r[13]-0x5F98)!=before+1)return;
     const auto node=mem_read32(c.r[13]-0x5F9C);
     if(!readable(node,0x68) || mem_read32(node)!=Mode || mem_read32(node+0x54)!=e.tags[1])return;
+    static const bool trace=getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_TEST_GAS_CADENCE");
+    if (trace && owner) {
+        static unsigned samples=0,rendered=0;
+        rendered+=visible;
+        if (++samples%120==0) {
+            log_message("[gas-cadence] owner_allocated=120 exposed="+std::to_string(rendered)+
+                        " latest_dt="+std::to_string(c.ps0[30]));
+            rendered=0;
+        }
+    }
+    if (!visible || !authoritative) return;
     e.tags[4]=mem_read32(node+0x5C);e.tags[3]=e.tags[4]?mem_read32(node+0x34):0;
     for(unsigned i=0;i<e.values.size();++i)e.values[i]=(!e.tags[4] && i>=6 && i<12)?0.f:u2f(mem_read32(node+emitter_offsets[i]));
     std::string error;if(!emitter_event_valid(e,error)){log_message("[coop-flame-rejected] "+error);return;}
     std::lock_guard lock(effect_mutex);e.sequence=++emitter_sequence;retain_native_event(emitters,e);
     if(getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_COOP_TRACE_LIFETIMES"))log_message("[coop-flame-host] sequence="+std::to_string(e.sequence)+" mode="+std::to_string(Mode)+" collision="+std::to_string(e.tags[4])+" active="+std::to_string(before+1));
 }
+#include "native_gas_motion.inc"
 bool install_native_emitter_capture(std::string& error){
     for(const auto [address,signature]:{std::pair{0x800D902Cu,0x9421FEE8u},std::pair{0x800D9490u,0x9421FFF0u},std::pair{0x800D94E8u,0x9421FFF0u},std::pair{0x800D98B8u,0x9421FFF0u},std::pair{0x800D9A8Cu,0x9421FFF8u},std::pair{0x800DB040u,0x9421FFD0u}})
         if(!ssne_find_func(address) || mem_read32(address)!=signature){error="Native flame visual lifecycle unavailable";return false;}
     if(!original_emitters[0]){for(unsigned i=0;i<3;++i)original_emitters[i]=ssne_find_func(emitter_factories[i])->func;
         ssne_install_hook(emitter_factories[0],emitter_factory_hook<0>);ssne_install_hook(emitter_factories[1],emitter_factory_hook<1>);ssne_install_hook(emitter_factories[2],emitter_factory_hook<2>);}
+    install_gas_motion();
+    static const auto gas_level_notices=observe_native_entities([](const NativeEntityNotice& notice){
+        if (notice.event==NativeEntityNotice::Event::LevelExit) {
+            gas_cadence={};
+        }
+    });
+    (void)gas_level_notices;
     return true;
 }
 struct OwnerGasStream {
