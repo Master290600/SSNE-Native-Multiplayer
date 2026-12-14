@@ -386,6 +386,29 @@ bool validate_native_weapon_selection(uint32_t actor,unsigned weapon,std::string
     if(!readable(instance,0x228) || !readable(mem_read32(instance+0xC),0x160) || !select || mem_read32(select->address)!=0x9421FFD8u){error="Native weapon-selection lifecycle unavailable";return false;}
     return true;
 }
+bool grant_native_second_colt(PPCContext& context,uint32_t actor){
+    // Use the pickup lifecycle so the second model, wheel and queued equip
+    // change together, including when a single Colt is already selected.
+    constexpr uint32_t pickup=0x800C6224u;
+    std::string error;
+    if(!context_ok(context) || !validate_native_weapon_selection(actor,1,error) ||
+       !ssne_find_func(pickup) || mem_read32(pickup)!=0x9421FFE8u)return false;
+    const auto entry=actor+0x4BC+24;
+    if(!mem_read32(entry+16) || mem_read32(entry+8)!=1 || !(mem_read32(entry+20)&2))return false;
+    for(unsigned i=0;i<2;++i){
+        const auto model=mem_read32(entry+4*i);
+        if(!readable(model,0x228) || mem_read32(model+0x1D4)!=actor ||
+           !readable(mem_read32(model+0xC),0x158))return false;
+    }
+    if(mem_read32(actor+0x5DC)==1 && mem_read32(entry+12)==1){
+        const auto capacity=mem_read32(actor+0x4AC),used=mem_read32(actor+0x4B0);
+        if(used>=capacity || capacity>1024 || !readable(mem_read32(actor+0x4A8),capacity*8))return false;
+    }
+    StackScratch scratch(context);
+    auto call=context;call.msr&=~0x8000u;call.r[1]-=0x100;mem_write32(call.r[1],context.r[1]);
+    call.r[3]=actor;call.r[4]=1;ssne_call(call,pickup);
+    return mem_read32(entry+8)==2 && !(mem_read32(entry+20)&1);
+}
 bool capture_native_weapon_modes(uint32_t actor,unsigned weapon,std::vector<int64_t>& modes,std::string& error) {
     if(!validate_native_weapon_selection(actor,weapon,error))return false;
     std::vector<int64_t> next(2,-1);

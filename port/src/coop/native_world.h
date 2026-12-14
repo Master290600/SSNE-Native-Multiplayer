@@ -62,6 +62,9 @@ public:
     NativeWorldSample capture(uint64_t tick) const;
     // Authoritative AI reads current gameplay fields once per decision.
     NativeWorldSample capture_for_bots(uint64_t tick) const;
+    // Only running Survival rounds without remote players. Never publish this
+    // subset or use it for round cleanup, which also needs projectiles.
+    NativeWorldSample capture_survival_enemies(uint64_t tick) const;
     // Host only: body/enemy poses are filled after their native evaluation.
     // The caller must complete that preparation before publishing this sample.
     NativeWorldSample capture_before_pose_preparation(uint64_t tick) const;
@@ -101,7 +104,7 @@ public:
     std::unique_ptr<PreparedLifetimes> prepare_lifetimes(const std::vector<uint8_t>&,uint64_t fresh_epoch,std::string& error);
     bool load_lifetimes(const std::vector<uint8_t>&,uint64_t fresh_epoch,std::string& error);
 private:
-    enum class CaptureScope { World, Bindings, Bots };
+    enum class CaptureScope { World, Bindings, Bots, SurvivalEnemies };
     NativeWorldSample capture(uint64_t tick,CaptureScope scope,bool defer_actor_poses=false,bool connected_players_only=false) const;
     struct Impl;std::shared_ptr<Impl> impl_;uint64_t subscription_=0;
 };

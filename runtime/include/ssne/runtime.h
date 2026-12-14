@@ -189,6 +189,7 @@ struct Cheats {
 void set_cheats(const Cheats& c);
 std::array<float, 2> cheat_movement_factors();  // speed and jump currently set on the host
 void set_cheat_host(bool enabled);  // session role changes, before the next guest update
+bool campaign_unlock_override();  // menu only, never advances saved progress
 bool cheats_available();  // the game's cheat code was found (USA Rev 1)
 bool cheats_active();     // a cheat is in effect right now
 bool cheat_flying();      // debug flight active; movement-only L ascent / R descent keeps weapon inputs intact

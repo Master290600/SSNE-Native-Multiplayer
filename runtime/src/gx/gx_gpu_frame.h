@@ -89,6 +89,9 @@ struct GpuCmd {
     uint8_t copy_fmt;       // copy format (0-15, texture-copy numbering) and intensity flag
     bool intensity;
     bool copy_fmt_known;    // false only for frames loaded from old captures
+    // Live COPY_TEX only. The final GX destination plus one, including
+    // composites. Zero keeps off-line captures on the original lifetime.
+    uint32_t copy_dst_tag = 0;
     // COPY_TEX into part of an earlier copy's texture (base_copy_id != 0): the result is a base_w x base_h copy that
     // keeps the base copy's texels and has this copy (out_w x out_h) at dst_col, dst_row, as the console's memory would
     uint64_t base_copy_id;

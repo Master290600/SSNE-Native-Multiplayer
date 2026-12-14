@@ -1,3 +1,4 @@
+#include "gx_geometry.h"
 // GPU renderer, guest side: records each frame (between display copies) as a list of commands for the
 // OpenGL executor (gx_gpu.cpp), which runs on the host's render thread.
 //
@@ -491,12 +492,7 @@ uint32_t batch(GpuFrame& f, uint32_t ntex, uint32_t stride, bool zsnap, size_t v
     return base;
 }
 
-// Indices of a primitive's triangles (same winding rules as the software rasterizer), relative to `base`.
-void add_indices(GpuFrame& f, uint8_t prim, size_t n, uint32_t tris, uint32_t base) {
-    GpuCmd& c = f.cmds.back();
-    size_t first = f.idx.size();
-    f.idx.resize(first + size_t(tris) * 3);
-    uint32_t* ip = f.idx.data() + first;
+void emit_indices(uint32_t*& ip,uint8_t prim,size_t n,uint32_t base) {
     auto tri = [&](size_t a, size_t b, size_t cc) {
         ip[0] = base + uint32_t(a); ip[1] = base + uint32_t(b); ip[2] = base + uint32_t(cc); ip += 3;
     };
@@ -515,6 +511,15 @@ void add_indices(GpuFrame& f, uint8_t prim, size_t n, uint32_t tris, uint32_t ba
         break;
     default: break;
     }
+}
+
+// Indices of a primitive's triangles (same winding rules as the software rasterizer), relative to `base`.
+void add_indices(GpuFrame& f, uint8_t prim, size_t n, uint32_t tris, uint32_t base) {
+    GpuCmd& c = f.cmds.back();
+    size_t first = f.idx.size();
+    f.idx.resize(first + size_t(tris) * 3);
+    uint32_t* ip = f.idx.data() + first;
+    emit_indices(ip,prim,n,base);
     c.idx_count = uint32_t(f.idx.size()) - c.idx_first;
 }
 
@@ -632,6 +637,54 @@ void gpu_record_vertices(uint8_t prim, uint32_t n, const GpuVcfg& vcfg, const Gp
     note_hud(f, off, n, stride, canvas_factor);
 }
 
+void prepare_mesh_indices(MeshPlan& m) {
+    uint32_t* ip=m.indices;
+    for(unsigned j=0;j<m.parts;++j){
+        auto& part=m.part[j];
+        part.index=uint16_t(ip-m.indices);
+        emit_indices(ip,part.prim,part.count,part.first);
+    }
+    m.elements=unsigned(ip-m.indices);
+}
+
+// All primitives use one perspective setup and no intervening state commands.
+// Keep depth-snap splits, vertex offsets, winding and HUD observations intact.
+void gpu_record_mesh(const MeshPlan& m,const GpuVcfg& vc,const GpuXf& xf,uint64_t version) {
+    GpuFrame& f=cur();
+    constexpr uint32_t stride=32;
+    const size_t start=f.vtx.size()-size_t(m.vertices)*stride;
+    counters.triangles+=m.elements/3;
+    const float canvas=refresh_state(m.part[0].count,[&](size_t i){
+        std::array<float,4> p;
+        std::memcpy(p.data(),f.vtx.data()+start+i*stride,sizeof(p));
+        return p;
+    });
+    if(R->state_vx!=version){
+        R->state.vcfg=vc;
+        R->state.xf=xf;
+        R->state_vx=version;
+        R->state_index=~0u;
+    }
+    for(unsigned j=0;j<m.parts;){
+        unsigned end=j+1;
+        const auto& first=m.part[j];
+        while(end<m.parts && m.part[end].snap==first.snap)++end;
+        const unsigned n=(end<m.parts ? m.part[end].first : m.vertices)-first.first;
+        const unsigned len=(end<m.parts ? m.part[end].index : m.elements)-first.index;
+        const auto off=start+first.first*stride;
+        const auto base=batch(f,vc.ntg,stride,first.snap,off,n,true);
+        const size_t idx=f.idx.size();
+        f.idx.resize(idx+len);
+        const auto* src=m.indices+first.index;
+        auto* out=f.idx.data()+idx;
+        const uint32_t delta=base-first.first;
+        for(unsigned k=0;k<len;++k)out[k]=src[k]+delta;
+        auto& cmd=f.cmds.back();
+        cmd.idx_count=uint32_t(f.idx.size())-cmd.idx_first;
+        for(;j<end;++j)note_hud(f,start+m.part[j].first*stride,m.part[j].count,stride,canvas);
+    }
+}
+
 void gpu_record_efb_copy(uint32_t cmd) {
     const bool discard=netplay_render_discard();
     uint32_t tl = g.bp[0x49], wh = g.bp[0x4A];
@@ -697,6 +750,7 @@ void gpu_record_efb_copy(uint32_t cmd) {
             c.out_h = half ? h / 2 : h;
             dst = e.addr;
         }
+        c.copy_dst_tag = dst + 1u;
         g_copies[dst] = std::move(e);
         mem_write32(dst, kMarker0);
         mem_write32(dst + 4, kMarker1);

@@ -75,7 +75,7 @@ void save_options(){
     if(services.options_path.empty())return;
     std::ofstream out(services.options_path,std::ios::binary|std::ios::trunc);
     out<<"SSNE-MP-2\n"<<std::quoted(options.name)<<' '<<options.enemies<<' '<<options.capacity<<' '<<options.pickups<<'\n'
-       <<std::quoted(options.host_name)<<' '<<std::quoted(options.pin)<<' '<<options.use_password<<' '<<options.skin<<'\n'<<host_endpoint.port<<' '<<options.hand_grenades<<' '<<options.sprint<<' '<<options.mirrored_levels<<' '<<options.regeneration<<'\n';out.close();
+       <<std::quoted(options.host_name)<<' '<<std::quoted(options.pin)<<' '<<options.use_password<<' '<<options.skin<<'\n'<<host_endpoint.port<<' '<<options.hand_grenades<<' '<<options.sprint<<' '<<options.mirrored_levels<<' '<<options.regeneration<<' '<<options.survival_chain_waves<<' '<<options.survival_shop<<'\n';out.close();
     options_save_failed=!out;if(options_save_failed)ssne::log_message("[native-network-options] save failed");
 }
 
@@ -162,9 +162,9 @@ void retire_result_overlay(PPCContext& c,bool restore_focus){
     changing=was_changing;
 }
 const char* tr(FrontText id){return frontend_text(id,native_menu_language());}
-enum class ExtrasText { Title, Grenades, Sprint, MirroredLevels, On, Off, ProfileHelp, HostHelp, Combat, Regeneration, RegenHelp };
+enum class ExtrasText { Title, Grenades, Sprint, MirroredLevels, On, Off, ProfileHelp, HostHelp, Combat, Regeneration, RegenHelp, ChainWaves, Shop };
 const char* extras_text(ExtrasText id){
-    static constexpr std::array<std::array<const char*,3>,11> labels{{
+    static constexpr std::array<std::array<const char*,3>,13> labels{{
         {{"Gameplay Extras","Gameplay Extras","Options de gameplay"}},
         {{"Hand grenades","Handgranaten","Grenades"}},
         {{"Sprint","Sprint","Course rapide"}},
@@ -176,7 +176,9 @@ const char* extras_text(ExtrasText id){
         {{"Regeneration","Regeneration","R\351g\351n\351ration"}},
         {{"Regenerates up to 50 HP after 3 seconds without damage.",
           "Heilt bis 50 LP nach 3 Sekunden ohne Schaden.",
-          "R\351g\351n\350re jusqu'\340 50 PV apr\350s 3 secondes sans d\351g\342ts."}}
+          "R\351g\351n\350re jusqu'\340 50 PV apr\350s 3 secondes sans d\351g\342ts."}},
+        {{"Chain waves","Wellen verketten","Encha\356ner les vagues"}},
+        {{"Survival shop","Survival-Shop","Boutique"}}
     }};
     return labels[unsigned(id)][native_menu_language()];
 }
@@ -399,7 +401,9 @@ void prepare_survival_setup(PPCContext& c,uint32_t owner,bool enabled){
         auto& saved=storage.at(gui);if(!saved.extra)saved.extra=call(c,0x80116084,saved.heap,8192);
         if(saved.extra){
             if(enabled)mem_write32(c.r[13]-0x69d4,2);
-            survival_setup_native::prepare(c,gui,saved.extra+3328,enabled,tr(FrontText::Survival));
+            survival_setup_native::prepare(c,gui,saved.extra+3328,enabled,tr(FrontText::Survival),
+                extras_text(ExtrasText::ChainWaves),options.survival_chain_waves,
+                extras_text(ExtrasText::Shop),options.survival_shop);
         }
     }
     gui=saved_gui;
@@ -558,6 +562,20 @@ void select(PPCContext& c){
     if((id==profile_extras_button || id==session_extras_button) &&
        request_gameplay_extras(c.r[3],native_root_id(c.r[3]),id,event))return;
     if(id==survival_setup_native::difficulty_enum && native_root_id(c.r[3])==0x64){if(event==14 && active() && host() && native_lobby_survival())survival_setup_native::changed(c,c.r[3]);return;}
+    if((id==survival_setup_native::chain_enum || id==survival_setup_native::shop_enum) && native_root_id(c.r[3])==0x64){
+        if((event==14 || event==22) && active() && host() && native_lobby_survival()){
+            if(const auto node=survival_setup_native::item(c,c.r[3],id)){
+                const auto value=mem_read32(node+0xd0);
+                if(value<=1){
+                    auto& toggle=id==survival_setup_native::shop_enum?options.survival_shop:options.survival_chain_waves;
+                    toggle=event==22?value==0:value==1;
+                    call(c,0x800f15d0,node,unsigned(toggle));
+                    save_options();
+                }
+            }
+        }
+        return;
+    }
     if(native_root_id(c.r[3])==group && setup_event(c,c.r[3],id,event))return;
     if(id==main_online_native::online_id && native_root_id(c.r[3])==0x3d){if(event==22)open_online(c,c.r[3]);return;}
     if(id==profile_skin_selector && native_root_id(c.r[3])==0xaf){
@@ -568,6 +586,14 @@ void select(PPCContext& c){
     if(id==main_exit_native::exit_id && native_root_id(c.r[3])==0x3d){if(event==22 && services.request_quit)services.request_quit();return;}
     if(id==lobby_invite && native_root_id(c.r[3])==0x9a){if(event==22 && active() && host() && native_lobby_visible() && c.r[3]==native_lobby_mouse_main())hotkey=8;return;}
     if(id==lobby_start || id==lobby_map || id==lobby_ready_button){if(event==22 && native_root_id(c.r[3])==0x9a)hotkey=id==lobby_start?7:id==lobby_map?5:6;return;}
+    // In the coop carousel the native confirm also reaches the parent.
+    // Hovering a category button can give it focus, so handling that same
+    // press here would rebuild the list before the parent reads the map.
+    // Explicit clicks still use native_frontend_mouse_event, and the
+    // carousel's category command remains available to the controller.
+    if(event==22 && (id==custom_levels_button || id==extended_levels_button) &&
+       active() && host() && c.r[3]==custom_level_menu_gui() &&
+       native_root_id(c.r[3])==0x4b && extended_level_menu_available(c))return;
     if(id==custom_levels_button){if(event==22)custom_level_menu_toggle(c,c.r[3]);return;}
     if(id==extended_levels_button){if(event==22)extended_level_menu_toggle(c,c.r[3]);return;}
     if(id==survival_button){if(event==12)survival_details(c,c.r[3]);if(event==22)hotkey=4;return;}
@@ -986,7 +1012,9 @@ void configure_native_frontend(NativeFrontendServices value){waiting_for_host_wo
             unsigned hand_grenades=1;if(in>>hand_grenades && hand_grenades<=1){options.hand_grenades=hand_grenades!=0;
                 unsigned sprint=0;if(in>>sprint && sprint<=1){options.sprint=sprint!=0;
                     unsigned mirrored_levels=0;if(in>>mirrored_levels && mirrored_levels<=1)options.mirrored_levels=mirrored_levels!=0;
-                    unsigned regeneration=0;if(in>>regeneration && regeneration<=1)options.regeneration=regeneration!=0;}}}}}
+                    unsigned regeneration=0;if(in>>regeneration && regeneration<=1)options.regeneration=regeneration!=0;
+                    unsigned chain_waves=0;if(in>>chain_waves && chain_waves<=1)options.survival_chain_waves=chain_waves!=0;
+                    unsigned shop=0;if(in>>shop && shop<=1)options.survival_shop=shop!=0;}}}}}
     }
 if(getenv("SSNE_TEST_HIDDEN"))if(const auto port=getenv("SSNE_NATIVE_MENU_PORT")){const auto n=std::strtol(port,nullptr,10);if(n>0 && n<=65535)host_endpoint.port=endpoint.port=unsigned(n);}}
 void install_native_frontend(){

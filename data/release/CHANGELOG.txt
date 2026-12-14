@@ -1,3 +1,29 @@
+1.2.9.1 (Windows x64)
+
+### Graphics and HUD
+
+- Select **Vulkan** under **F12 > Graphics**, then restart the game. OpenGL remains the default. Mesa Zink has its own entry.
+- Vulkan includes anti-aliasing, improved HD texture loading and precompiled shaders. Fixed two sky rendering issues in Atlantis.
+- Added 25 HD crosshairs, updated kill feed icons and HD digits for the grenade counter.
+
+### Survival
+
+- New arenas from the campaign, adjusted spawn points, a gentler opening and more enemy types, including flying Dum Dums and Berserkers.
+- **Chain waves** allows the next wave to begin while enemies from the previous wave are still alive.
+- Enable the optional shop in the lobby and open it with **B** or your custom key. Earn **2 credits per kill** and **10 per completed wave**. Buy a second Colt, the Serious Bomb, ammo, power-ups and more.
+- Fixed issues with death and respawning, power-up duration and combo music continuing after a combo ends.
+
+### Other changes
+
+- Discord Rich Presence shows the game and elapsed time by default. You can turn it off under **F12 > Players**.
+- The Unlock Everything cheat also covers the Extended campaign.
+
+### Installation
+
+Extract the Windows ZIP and run **SSNE-RECOOP-Native.exe**. Use your own European GameCube disc image (G3BP9G, revision 0). When updating, select **Update Game** if prompted. RecompLauncher users can run Easy Setup again. The PAL PS2 ISO and HD pack are optional. You can reuse your existing HD installation.
+
+Please update everyone in your online session to **1.2.9.1** (build 269, protocol 72). Bots and Survival may still have bugs.
+
 1.2.9.0 (Windows x64)
 
 The Windows ZIP now includes the original Serious Sam 2 hand-grenade pickup and projectile models and textures, HUD icon and grenade sounds. Easy Setup and the standalone launcher use the bundled resources automatically. Hand grenades can be enabled in Gameplay Extras.

@@ -98,6 +98,7 @@ bool stop_native_brush_audio(PPCContext&,std::string& error);
 bool validate_native_brush_geometry(uint32_t object,int64_t resource,int64_t segment,float progress,std::string& error);
 bool apply_native_brush_geometry(PPCContext&,uint32_t object,int64_t resource,int64_t segment,float progress,std::string& error);
 void set_local_brush_collision_progress(PPCContext&,uint32_t manager,unsigned resource,float progress);
+bool grant_native_second_colt(PPCContext&,uint32_t actor);
 bool validate_native_weapon_selection(uint32_t actor,unsigned weapon,std::string& error);
 bool apply_native_weapon_selection(PPCContext&,uint32_t actor,unsigned weapon,bool available,std::string& error);
 // Committed fire/ammo modes, one per native hand; -1 denotes no instance.

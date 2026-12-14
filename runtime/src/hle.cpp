@@ -2909,7 +2909,7 @@ void hle_unlocked(PPCContext& ctx) {
     *slot = nullptr;
     g_orig_unlocked(ctx);
     *slot = &hle_unlocked;
-    if ((g_cheat_bits.load() & 8) && cheat_mode_allowed()) ctx.r[3] = 1;
+    if (campaign_unlock_override()) ctx.r[3] = 1;
 }
 
 void hle_player_cheats(PPCContext& ctx) {
@@ -4088,6 +4088,14 @@ void set_cheats(const Cheats& c) {
     g_cheat_speed = std::clamp(c.speed, 0.5f, 3.0f);
     g_cheat_jump = std::clamp(c.jump, 0.5f, 5.0f);
     g_cheat_damage = std::clamp(c.damage, 1.0f, 100.0f);
+}
+bool campaign_unlock_override() {
+    // Unlocking menus must work before gameplay starts. Never let a guest
+    // change the host's catalogue or enable any gameplay cheats here.
+    if (!g_cheats_ok.load() || !(g_cheat_bits.load() & 8)) return false;
+    if (mem_read32(game_address(0x802DB0E0u)) == 3)
+        return !g_netplay_active || (g_cheat_host.load() && !replica_simulation());
+    return cheat_mode_allowed();
 }
 bool cheats_available() { return g_cheats_ok.load(); }
 std::array<float, 2> cheat_movement_factors() {

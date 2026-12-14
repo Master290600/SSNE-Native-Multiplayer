@@ -39,6 +39,7 @@ const ActionInfo kActions[ACT_COUNT] = {
 const ActionInfo kMultiplayerActions[MP_COUNT] = {
     {"chat", "Open multiplayer chat"}, {"ping", "Mark target or location"},
     {"roster", "Hold player list"}, {"afk", "Toggle AFK companion"},
+    {"survival_shop", "Survival shop"},
 };
 
 bool reserved_multiplayer_key(int code) {
@@ -241,6 +242,7 @@ void Settings::reset_keyboard() {
 
 void Settings::reset_multiplayer() {
     for(auto& slots:multiplayer)for(auto& binding:slots)binding={};
+    multiplayer[MP_SHOP][0]=Bind::key(SDL_SCANCODE_B);
     multiplayer[MP_CHAT][0]=Bind::key(SDL_SCANCODE_T);
     multiplayer[MP_PING][1]=Bind::mouse(SDL_BUTTON_MIDDLE);
     multiplayer[MP_ROSTER][0]=Bind::key(SDL_SCANCODE_H);
@@ -457,6 +459,7 @@ bool load_settings(Settings& s, const std::string& path) {
     get("pause_in_menu", s.pause_in_menu);
     get("pause_unfocused", s.pause_unfocused);
     get("skip_intros", s.skip_intros);
+    get("discord_presence", s.discord_presence);
     get("state_slot", s.state_slot);
     if(s.game_language < -1 || s.game_language > 2)s.game_language=-1;
     if(const auto field=kv.find("game_language");field!=kv.end()) {
@@ -583,7 +586,8 @@ bool load_settings(Settings& s, const std::string& path) {
     if (s.prompts != "gamecube" && s.prompts != "xbox" && s.prompts != "playstation" && s.prompts != "keyboard")
         s.prompts = "auto";
     // Sanitize.
-    if (s.renderer != "software" && s.renderer != "vulkan") s.renderer = "gpu";
+    if (s.renderer == "vulkan") s.renderer = "zink";  // Legacy Vulkan option used Mesa Zink.
+    if (s.renderer != "software" && s.renderer != "zink" && s.renderer != "vulkan-native") s.renderer = "gpu";
     s.scale = std::clamp(s.scale, -1, 8);
     s.aspect = std::clamp(s.aspect, 0, 3);
     {
@@ -730,6 +734,7 @@ bool save_settings(const Settings& s, const std::string& path) {
     o << "game_language = " << (s.game_language>=-1 && s.game_language<=2?s.game_language:-1) << "    # next start: -1 saved game choice, 0 English, 1 German, 2 French\n";
     o << "pause_in_menu = " << (s.pause_in_menu ? 1 : 0) << "\n";
     o << "pause_unfocused = " << (s.pause_unfocused ? 1 : 0) << "    # pause while the window is in the background\n";
+    o << "discord_presence = " << (s.discord_presence ? 1 : 0) << "    # share the game and elapsed time with Discord desktop\n";
     o << "skip_intros = " << (s.skip_intros ? 1 : 0) << "    # start at the main menu\n";
     o << "state_slot = " << s.state_slot << "    # save state slot for F5 (save) / F9 (load), 1-5\n";
     namespace fs = std::filesystem;

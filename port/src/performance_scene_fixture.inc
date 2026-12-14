@@ -26,7 +26,15 @@ void perf_scene_fixture_frame(PPCContext& context,uint64_t frame){
         try{ssne_call(call,fn);}catch(...){std::memcpy(ssne::host_ptr(context.r[1]-0x300),saved.data(),saved.size());throw;}
         std::memcpy(ssne::host_ptr(context.r[1]-0x300),saved.data(),saved.size());return true;
     };
-    if(!started && error.empty() && now>=poll){
+    // Explicit, read-only capture. Suppress per-frame menu diagnostics
+    // during gameplay without arming, moving a player or spawning a wave.
+    static const bool observe_only=[] {
+        const auto* v=std::getenv("SSNE_PERF_OBSERVE_ONLY");
+        return v && !std::strcmp(v,"1");
+    }();
+    if(observe_only)
+        ssne::perf::fixture_quiet.store(scene==4 && !busy,std::memory_order_relaxed);
+    if(!observe_only && !started && error.empty() && now>=poll){
         poll=now+std::chrono::milliseconds(200);
         const auto* path=getenv("SSNE_PERF_SCENE_ARM_FILE");std::ifstream input(path?path:"scene-arm.txt");std::string command;input>>command;
         if(command=="start" && scene==4 && !busy && ssne::player_control_active()){

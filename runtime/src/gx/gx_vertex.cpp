@@ -1,3 +1,4 @@
+#include "gx_geometry.h"
 // Vertex loader + transform unit (XF): attribute decode, matrices, lighting, texgen.
 #include <algorithm>
 #include <bit>
@@ -822,7 +823,7 @@ bool write_world_vertices(const GpuDrawFmt& fmt, const uint8_t* p, uint32_t coun
 
 } // namespace
 
-bool gpu_draw(uint8_t prim, int vat, const uint8_t* data, uint32_t count) {
+static bool gpu_draw_impl(uint8_t prim, int vat, const uint8_t* data, uint32_t count, MeshPlan* mesh) {
     if (prim == PRIM_LINES || prim == PRIM_LINESTRIP || prim == PRIM_POINTS) return false;  // expanded on the CPU
     if (g_vsetup_dirty) {
         for (GpuDrawFmt& f : g_fmts) f.valid = false;
@@ -832,6 +833,9 @@ bool gpu_draw(uint8_t prim, int vat, const uint8_t* data, uint32_t count) {
     if (!F.valid) build_fmt(vat & 7, F);
     if (!F.ok) return false;
     const DrawSetup& S = F.S;
+    if(mesh && (F.world!=GpuDrawFmt::WorldInput::Indexed16Color || S.ortho || S.vsize!=8 ||
+                netplay_render_local() || netplay_render_discard() || netplay_render_gui_camera()))
+        return false;
     // Only the two witnessed image descriptors, quad counts and indexed
     // world positions can carry the extra attribute for this local sky.
     constexpr uint32_t white_image0 = 1u | (1u << 10) | (4u << 20);
@@ -883,12 +887,24 @@ bool gpu_draw(uint8_t prim, int vat, const uint8_t* data, uint32_t count) {
     }
 
     const GpuVtxLayout L = gpu_vtx_layout(attrs);
+    if(mesh && (image0==white_image0 || image0==sky_image0 || L.stride!=32))return false;
     uint8_t* out = gpu_vtx_reserve(size_t(count) * L.stride);
     const bool need_nrm = attrs & (VA_GEO | VA_RNRM);
     double zn = (double(xfr_f(0x1F)) - double(xfr_f(0x1C))) / 16777216.0, zf = double(xfr_f(0x1F)) / 16777216.0;
     double zlo = std::max(std::min(zn, zf) + 1e-5, 1e-5), zhi = std::min(std::max(zn, zf) - 1e-5, 1.0 - 1e-5);
     double vp2 = double(xfr_f(0x1C)), vp5 = double(xfr_f(0x1F));
     bool zsnap = false;
+    if(mesh){
+        for(unsigned j=0;j<mesh->parts;++j){
+            auto& part=mesh->part[j];
+            const auto* input=data+3*(j+1)+size_t(part.first)*8;
+            auto* dst=out+size_t(part.first)*32;
+            part.snap=write_world_vertices<GpuDrawFmt::WorldInput::Indexed16Color,false>(
+                F,input,part.count,dst,zlo,zhi,vp2,vp5);
+        }
+        gpu_record_mesh(*mesh,g_vc_last,g_xf_last,g_vx_version);
+        return true;
+    }
     if (!keep_sky_pos && F.world != GpuDrawFmt::WorldInput::Generic) {
         auto write = [&]<GpuDrawFmt::WorldInput input>() {
             return S.ortho ? write_world_vertices<input,true>(F,data,count,out,zlo,zhi,vp2,vp5)
@@ -997,6 +1013,14 @@ bool gpu_draw(uint8_t prim, int vat, const uint8_t* data, uint32_t count) {
     }
     gpu_record_vertices(prim, count, g_vc_last, g_xf_last, g_vx_version, zsnap);
     return true;
+}
+
+bool gpu_draw(uint8_t prim, int vat, const uint8_t* data, uint32_t count) {
+    return gpu_draw_impl(prim,vat,data,count,nullptr);
+}
+
+bool gpu_draw_mesh(MeshPlan& mesh,int vat,const uint8_t* data) {
+    return gpu_draw_impl(mesh.part[0].prim,vat,data,mesh.vertices,&mesh);
 }
 
 void decode_vertices(int vat, const uint8_t* data, uint32_t count, std::vector<Vtx>& out) {

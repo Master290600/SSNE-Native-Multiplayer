@@ -1,3 +1,4 @@
+#include "gx_geometry.h"
 // GX command processor: parses the FIFO / display-list command stream and drives the pipeline.
 #include <algorithm>
 #include <atomic>
@@ -152,6 +153,71 @@ void load_xf(const uint8_t* p) {
 
 size_t parse(const uint8_t* p, size_t n, int depth);
 
+#ifndef SSNE_GX_FIFO_CONTEXT_TEST
+const bool mesh_cache_enabled=[](){
+    const char* s=std::getenv("SSNE_GX_GEOMETRY");
+    // Disable with SSNE_GX_GEOMETRY=0 to compare with the standard decoder.
+    return !s || std::strcmp(s,"0")!=0;
+}();
+// Called only for a complete in-RAM display list on the regular GPU path.
+// Accept only draws with one VAT, followed by optional zero padding. Validate
+// the entire stream before changing counters, vertex memory or draw state.
+bool draw_mesh_list(const uint8_t* p, size_t n) {
+    if (n<64 || n>4608 || p[0]<PRIM_QUADS || p[0]>PRIM_TRIFAN+7 ||
+        (g.xf_reg[0x26]&1) || grenade_scope_model || custom_crosshair_stream_active() ||
+        decode_debug_enabled() || !gpu_vertex_shading() || !gpu_enabled() || gpu_compare_on())
+        return false;
+    const int vat=p[0]&7;
+    if(vertex_size(vat)!=8) return false;
+    uint32_t key=2166136261u;
+    size_t i=0;
+    unsigned parts=0, vertices=0;
+    uint32_t shape[MeshPlan::max_parts];
+    while(i<n && p[i]){
+        if(n-i<3 || parts==MeshPlan::max_parts || (p[i]&7)!=vat) return false;
+        const unsigned prim=p[i]&0xf8;
+        const unsigned count=(unsigned(p[i+1])<<8)|p[i+2];
+        if(prim<PRIM_QUADS || prim>PRIM_TRIFAN || count<3 ||
+           (prim<=PRIM_QUADS2 && count%4) || (prim==PRIM_TRIANGLES && count%3) ||
+           vertices+count>MeshPlan::max_vertices || count*8>n-i-3) return false;
+        shape[parts++]=(prim<<16)|count;
+        key=(key^shape[parts-1])*16777619u;
+        vertices+=count;
+        i+=3+size_t(count)*8;
+    }
+    if(!parts || n-i>63) return false;
+    for(size_t j=i;j<n;++j) if(p[j]) return false;
+
+    // A hash selects a slot only. Matching the entire shape protects against
+    // collisions, reused guest addresses and lists rebuilt in alternating buffers.
+    constexpr unsigned slots=512;
+    static thread_local std::unique_ptr<MeshPlan> cache[slots];
+    auto& entry=cache[(key^(key>>16))&(slots-1)];
+    if(!entry)entry=std::make_unique<MeshPlan>();
+    auto& m=*entry;
+    bool hit=m.parts==parts;
+    for(unsigned j=0;hit && j<parts;++j)
+        hit=shape[j]==((uint32_t(m.part[j].prim)<<16)|m.part[j].count);
+    if(!hit){
+        m.parts=parts;
+        m.vertices=vertices;
+        m.elements=0;
+        unsigned first=0;
+        for(unsigned j=0;j<parts;++j){
+            const auto count=uint16_t(shape[j]);
+            m.part[j]={uint16_t(first),count,0,uint8_t(shape[j]>>16),false};
+            first+=count;
+        }
+        prepare_mesh_indices(m);
+    }
+    if(!gpu_draw_mesh(m,vat,p))return false;
+    s_prims+=parts;
+    s_verts+=vertices;
+    s_cmds+=parts+(n-i);
+    return true;
+}
+#endif
+
 void call_display_list(uint32_t addr, uint32_t size, int depth) {
     if (depth > 4 || size > 0x400000) return;
     std::vector<uint8_t> dl(size);
@@ -163,6 +229,9 @@ void call_display_list(uint32_t addr, uint32_t size, int depth) {
     else
         for (uint32_t i = 0; i < size; i++) dl[i] = mem_read8(addr + i);
     s_dls++;
+#ifndef SSNE_GX_FIFO_CONTEXT_TEST
+    if (mesh_cache_enabled && !depth && draw_mesh_list(dl.data(),dl.size())) return;
+#endif
     parse(dl.data(), dl.size(), depth + 1);
 }
 
@@ -305,6 +374,18 @@ std::atomic<bool> g_gx_sleeping{false}, g_sync_waiting{false}, g_stop{false};
 std::mutex WM;                           // wake-ups (with the two condition variables)
 std::condition_variable g_wake_cv, g_done_cv;
 std::thread* g_gx_thread = nullptr;
+
+// Out-of-band command at the byte boundary following the world draw.
+// g_head and g_done are raw monotonic ring positions. No synthetic GX
+// byte is inserted, including when a guest opcode is only half written.
+// The producer publishes the floats with the position. The decoder owns
+// the payload until it releases the slot, after recording the correction.
+struct WideCommand {
+    std::atomic<uint64_t> position{UINT64_MAX};
+    float tangent=0, strength=0;
+} wide_command;
+bool wide_pending() { return wide_command.position.load()!=UINT64_MAX; }
+
 void enqueue_context_choice(const detail::GxDecodeChoice& choice,const GxDecodeMarkerDebug& debug={}){
     std::unique_lock lock(g_context_mutex);
     if(choice==g_producer_choice&&debug.serial==g_producer_debug.serial)return;
@@ -340,24 +421,34 @@ void gx_thread_main() {
         if (h == taken) {
             // Writes come in bursts: wait a little before sleeping (a wake-up costs more than a short spin).
             for (int i = 0; i < 4000 && h == taken; i++) { cpu_relax(); h = g_head.load(std::memory_order_acquire); }
-            if (h == taken) {
+            if (h == taken && !wide_pending()) {
                 std::unique_lock<std::mutex> lk(WM);
                 g_gx_sleeping.store(true);
-                while ((h = g_head.load()) == taken && !g_stop.load()) g_wake_cv.wait(lk);
+                while ((h = g_head.load()) == taken && !wide_pending() && !g_stop.load()) g_wake_cv.wait(lk);
                 g_gx_sleeping.store(false);
                 if (g_stop.load()) return;
             }
         }
         {
             std::lock_guard<std::mutex> lk(G);
-            size_t old = g_pending.size(), n = size_t(h - taken), at = size_t(taken & kRingMask);
-            g_pending.resize(old + n);
-            size_t first = std::min<size_t>(n, size_t(kRingSize) - at);
-            memcpy(g_pending.data() + old, g_ring + at, first);
-            if (n > first) memcpy(g_pending.data() + old + first, g_ring, n - first);
-            g_taken.store(h, std::memory_order_release);
-            if(gx_scoped_context_enabled())ingest_context_marks(h);
-            process_pending();
+            // The producer publishes the boundary before it can advance
+            // g_head past it. Split a burst here, keeping the rest in the ring.
+            const uint64_t boundary=wide_command.position.load(std::memory_order_acquire);
+            if(boundary<h)h=boundary;
+            if(h!=taken){
+                size_t old = g_pending.size(), n = size_t(h - taken), at = size_t(taken & kRingMask);
+                g_pending.resize(old + n);
+                size_t first = std::min<size_t>(n, size_t(kRingSize) - at);
+                memcpy(g_pending.data() + old, g_ring + at, first);
+                if (n > first) memcpy(g_pending.data() + old + first, g_ring, n - first);
+                g_taken.store(h, std::memory_order_release);
+                if(gx_scoped_context_enabled())ingest_context_marks(h);
+                process_pending();
+            }
+            if(boundary==h){
+                if(gpu_enabled())gpu_record_wide_angle(wide_command.tangent,wide_command.strength);
+                wide_command.position.store(UINT64_MAX,std::memory_order_release);
+            }
         }
         taken = h;
         g_done.store(h);
@@ -414,21 +505,48 @@ void gx_sync() {
     struct FenceSnapshot {uint64_t head;~FenceSnapshot(){record_context_fence(head);}} snapshot{g_head.load()};
     if (!g_gx_thread) return;
     uint64_t h = snapshot.head;
-    if (g_done.load() >= h) return;
+    // A correction may be the last command, with no trailing GX bytes.
+    if (g_done.load() >= h && !wide_pending()) return;
     for (int i = 0; i < 4000; i++) {
-        if (g_done.load(std::memory_order_acquire) >= h) return;
+        if (g_done.load(std::memory_order_acquire) >= h && !wide_pending()) return;
         cpu_relax();
     }
     std::unique_lock<std::mutex> lk(WM);
     g_sync_waiting.store(true);
-    while (g_done.load() < h && !g_stop.load()) g_done_cv.wait(lk);
+    while ((g_done.load() < h || wide_pending()) && !g_stop.load()) g_done_cv.wait(lk);
     g_sync_waiting.store(false);
 }
 
-void gx_record_wide_angle(float tan_half_horizontal,float strength) {
+static void record_wide_sync(float tan_half_horizontal,float strength) {
     gx_sync();
     std::lock_guard<std::mutex> lock(G);
     if(gpu_enabled())gpu_record_wide_angle(tan_half_horizontal,strength);
+}
+
+static void queue_wide(float tangent,float strength) {
+    if(!g_gx_thread || !gx_scoped_context_enabled() || decode_debug_enabled() || wide_pending()){
+        record_wide_sync(tangent,strength);
+        return;
+    }
+    const auto boundary=g_head.load(std::memory_order_relaxed);
+    wide_command.tangent=tangent;
+    wide_command.strength=strength;
+    wide_command.position.store(boundary);
+    if(g_gx_sleeping.load()){
+        std::lock_guard<std::mutex> lk(WM);
+        g_wake_cv.notify_one();
+    }
+}
+
+static std::atomic<bool> async_wide_enabled{false};
+void gx_set_async_wide_angle(bool enable) {
+    async_wide_enabled.store(enable,std::memory_order_relaxed);
+}
+
+void gx_record_wide_angle(float tan_half_horizontal,float strength) {
+    const bool enabled=async_wide_enabled.load(std::memory_order_relaxed);
+    if(enabled)queue_wide(tan_half_horizontal,strength);
+    else record_wide_sync(tan_half_horizontal,strength);
 }
 
 bool configure_hand_grenade_model(const std::filesystem::path& profile, const std::filesystem::path& packaged) {

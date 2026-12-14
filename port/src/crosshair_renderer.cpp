@@ -7,7 +7,7 @@
 
 #include <SDL.h>
 #include <SDL_opengl.h>
-#include "presentation_gl.h"
+#include "presentation_texture.h"
 #include <algorithm>
 #include <filesystem>
 #include <cmath>
@@ -30,8 +30,8 @@ struct State {
     std::string directory_text,selected,catalog_error,image_error,preview_error;
     std::vector<std::string> files;
     std::shared_ptr<const ssne::CustomCrosshairImage> image;
-    GLuint preview=0;
-    SDL_GLContext preview_context=nullptr,last_attempt_context=nullptr;
+    uint64_t preview=0;
+    void* preview_context=nullptr; void* last_attempt_context=nullptr;
     bool published=false,published_enabled=false,requested_enabled=false;
     bool published_native_color=true,requested_native_color=true;
     int published_size=32,published_opacity=100,requested_size=32,requested_opacity=100;
@@ -51,7 +51,7 @@ void publish(bool enabled,int size,int opacity,bool native_color) {
 void release_preview() {
     // A replaced/destroyed context owns its old objects; never delete its numeric
     // texture ID in a different context, where it might name an unrelated object.
-    if(state.preview&&state.preview_context&&state.preview_context==SDL_GL_GetCurrentContext())port::gl::DeleteTextures(1,&state.preview);
+    if(state.preview&&state.preview_context&&state.preview_context==texture_context())release_texture(state.preview);
     state.preview=0;state.preview_context=nullptr;
 }
 void clear_image(int size,int opacity) {
@@ -82,9 +82,16 @@ struct UploadState {
     }
 };
 bool upload_preview() {
-    state.preview_error.clear();state.last_attempt_context=SDL_GL_GetCurrentContext();
+    state.preview_error.clear();state.last_attempt_context=texture_context();
     if(!state.last_attempt_context) {state.preview_error="Crosshair preview is not ready.";return false;}
     if(!state.image)return false;
+    if (texture_backend.context) {
+        state.preview=upload_texture_rgba(state.image->width,state.image->height,state.image->rgba.data());
+        if (!state.preview) { state.preview_error="Cannot upload the crosshair preview; the original is kept."; return false; }
+        state.preview_context=state.last_attempt_context;
+        ++state.preview_uploads;
+        return true;
+    }
     // Isolate this upload from an earlier GL error without spinning indefinitely.
     for(unsigned i=0;i<16&&port::gl::GetError()!=GL_NO_ERROR;++i){}
     GLuint texture=0;bool okay=false;
@@ -184,7 +191,7 @@ void update_crosshair_renderer(Settings& settings,bool reload) {
     if(!state.selected_known||state.selected!=settings.crosshair_file||reload) {
         state.selected=settings.crosshair_file;state.selected_known=true;load_selected(settings);
     } else if(state.image) {
-        const auto current=SDL_GL_GetCurrentContext();
+        const auto current=texture_context();
         if(state.preview&&current&&state.preview_context!=current){state.preview=0;state.preview_context=nullptr;}
         // Context recovery retries the upload, never filesystem decoding. An
         // upload failure in the same context retries only on explicit Refresh.

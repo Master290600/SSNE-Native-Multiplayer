@@ -1634,7 +1634,17 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
         for(const auto& binding:native_.player_bindings())ssne::apply_ammo_limits(mem_read32(binding.actor+0x5E8));
         static const bool prepared_capture=[] {const auto* value=getenv("SSNE_HOST_PREPARED_CAPTURE");return !value || strcmp(value,"0");}();
         static const bool connected_capture=[] {const auto* value=getenv("SSNE_ACTIVE_PLAYER_SNAPSHOTS");return !value || strcmp(value,"0");}();
-        bool idle_eligible=!survival_enabled_ && idle_publication && paced_capture && demand && gameplay && capture_epoch==epoch_ && mem_read32(ssne::game_address(0x802DB1BC))==1 && !demand->tcp_peers && demand->all_ready && !exact_publication_probe && !(!fixture_dumped_ && env_requested("SSNE_COOP_CAPTURE_RAM"));
+        bool idle_eligible=idle_publication && paced_capture && demand && gameplay && capture_epoch==epoch_ && mem_read32(ssne::game_address(0x802DB1BC))==1 && !demand->tcp_peers && demand->all_ready && !exact_publication_probe && !(!fixture_dumped_ && env_requested("SSNE_COOP_CAPTURE_RAM"));
+        const bool survival=survival_enabled_.load();
+        if(idle_eligible && survival){
+            // Only a stable local round can use the reduced publication rate.
+            // Countdown, defeat, cleanup, joins and bots need the whole world.
+            static const bool local_round=[] {const auto* v=getenv("SSNE_HOST_SURVIVAL_LOCAL");return !v || strcmp(v,"0");}();
+            idle_eligible=local_round && demand->host.slot<max_players && demand->host.generation &&
+                survival_native_epoch_==capture_epoch &&
+                survival_.state().phase==SurvivalPhase::Running && !server_->bot_mask() &&
+                ssne::native_survival_resources_ready();
+        }
         if(idle_eligible)for(unsigned slot=0;slot<capacity_;++slot)if(players_[slot]!=demand->owners[slot] || join_placements_[slot].player.generation){idle_eligible=false;break;}
         // Bone ESP/aim reads native skeleton RAM at camera frequency. Its
         // offscreen poses previously benefited from publication preparation;
@@ -1643,8 +1653,24 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
         bool idle_locals_done=false;
         if(idle_eligible){idle_locals_done=maintain_idle_host_locals(context,*demand,capture_epoch,connected_capture);if(!idle_locals_done)idle_eligible=false;}
         if(!host_idle_reported_ || *host_idle_reported_!=idle_eligible){host_idle_reported_=idle_eligible;if(log_)log_("[coop-host-publication-policy] idle="+std::to_string(idle_eligible)+" interval_ms="+std::to_string(idle_eligible?100:16)+" peers="+std::to_string(demand?demand->tcp_peers:0)+" serial="+std::to_string(demand?demand->serial:0));}
+        bool round_advanced=false;
         if(!idle_eligible)host_idle_publication_clock_.reset();
-        else if(!host_idle_publication_clock_.due(std::chrono::steady_clock::now(),std::chrono::milliseconds(100)))return;
+        else if(!host_idle_publication_clock_.due(std::chrono::steady_clock::now(),std::chrono::milliseconds(100))){
+            if(!survival)return;
+            // Keep the original observation cadence even between full snapshots.
+            // A changed round or purchase must reach the HUD in this same frame.
+            const auto before=survival_.state();
+            const auto wallet=wallets_[demand->host.slot];
+            const auto enemies=native_.capture_survival_enemies(frame);
+            const bool changed=update_survival_round(context,enemies,frame);
+            round_advanced=true;
+            const auto& after=survival_.state();
+            const auto& current=wallets_[demand->host.slot];
+            if(!changed && before.phase==after.phase && before.wave==after.wave &&
+               before.active_enemies==after.active_enemies && before.kills==after.kills &&
+               before.playing_mask==after.playing_mask && before.survival_ms/1000==after.survival_ms/1000 &&
+               wallet.balance==current.balance && wallet.serial==current.serial)return;
+        }
         static const bool compare_capture=env_requested("SSNE_TEST_HIDDEN") && env_requested("SSNE_TEST_COMPARE_HOST_CAPTURE");
         std::optional<NativeWorldSample> reference_capture;
         if(compare_capture){
@@ -1671,7 +1697,7 @@ void NativeSession::frame(PPCContext& context,uint64_t frame) {
             unsigned connected=0,reserved=0;for(const auto& [id,e]:sample.entities)if(e.kind==EntityKind::Player){if(e.owner.generation)++connected;else ++reserved;}
             log_("[coop-host-published-players] connected="+std::to_string(connected)+" reserved="+std::to_string(reserved)+" epoch="+std::to_string(sample.epoch));
         }
-        if(update_survival_round(context,sample,frame))sample=connected_capture?native_.capture_for_publication(frame,prepared_capture):prepared_capture?native_.capture_before_pose_preparation(frame):native_.capture(frame);
+        if(!round_advanced && update_survival_round(context,sample,frame))sample=connected_capture?native_.capture_for_publication(frame,prepared_capture):prepared_capture?native_.capture_before_pose_preparation(frame):native_.capture(frame);
         host_capture_entities_=sample.entities.size();
         if(ssne::perf::enabled.load(std::memory_order_relaxed)){std::lock_guard lock(ssne::perf::context_mutex);ssne::perf::context.entities=sample.entities.size();}
         // Remote cameras may see an actor culled from the host's own view.

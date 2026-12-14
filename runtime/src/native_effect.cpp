@@ -380,6 +380,7 @@ void commit_marker(PPCContext& ctx,const MarkerDamage& damage,float health,float
         auto event=*damage.hud;
         event.damage=damage.health-health;
         event.kill=kill;
+        if(kill && event.player<combat_hud::enemy_kills.size())++combat_hud::enemy_kills[event.player];
         combat_hud::authority.record(event);
     }
     if(damage.generation){

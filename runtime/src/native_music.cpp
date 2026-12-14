@@ -219,19 +219,34 @@ bool update_native_combo_music(PPCContext& context,uint32_t actor,std::string& e
     const auto base=context.r[1]-0x600;std::vector<uint8_t> stack(0x600);
     std::memcpy(stack.data(),g_ram+(base-0x80000000u),stack.size());
     auto call=context;call.msr&=~0x8000u;call.r[1]-=0x100;mem_write32(call.r[1],context.r[1]);
-    uint32_t track=combo_restore_track;
-    if(active){
-        if(!ssne_find_func(0x80162844u)){error="Original combo music name resolver unavailable";return false;}
-        call.r[3]=0x80212038u;ssne_call(call,0x80162844u);track=call.r[3];
-    }
-    if(!native_music_track_valid(track)){
+    // Survival can start with no level music. Silence is a valid restore
+    // target. Never save the spree itself as the track to return to.
+    call.r[3]=0x80212038u;ssne_call(call,0x80162844u);
+    const auto spree=call.r[3];
+    if(!native_music_track_valid(spree)){
         std::memcpy(g_ram+(base-0x80000000u),stack.data(),stack.size());
-        error="Original combo/level music track unavailable";return false;
+        error="Original combo music track unavailable";return false;
     }
+    const auto level_track=[&](uint32_t id){return id!=spree && native_music_track_valid(id);};
+    constexpr uint32_t pending=0x802DCD0Cu,current=0x802DCD10u;
     if(active){
-        combo_restore_track=mem_read32(0x802DCD0Cu);
-        if(!native_music_track_valid(combo_restore_track))combo_restore_track=mem_read32(0x802DCD10u);
+        combo_restore_track=mem_read32(pending);
+        if(!level_track(combo_restore_track))combo_restore_track=mem_read32(current);
+        if(!level_track(combo_restore_track))combo_restore_track=UINT32_MAX;
+    }else if(!level_track(combo_restore_track)){
+        // Cancel only our pending request. PAL stop(0,0) releases the
+        // grouped background streams without waiting or touching speech.
+        if(mem_read32(pending)==spree)mem_write32(pending,UINT32_MAX);
+        if(mem_read32(current)==spree){
+            call.r[3]=0;call.r[4]=0;ssne_call(call,0x8011174Cu);
+            mem_write32(current,UINT32_MAX);
+        }
+        combo_music_active=false;combo_restore_track=UINT32_MAX;
+        std::memcpy(g_ram+(base-0x80000000u),stack.data(),stack.size());
+        log_message("[coop-local-combo-music] active=0 restore=silence");
+        return true;
     }
+    const auto track=active?spree:combo_restore_track;
     struct Scope{bool old=combo_presentation;Scope(){combo_presentation=true;}~Scope(){combo_presentation=old;}} scope;
     call.r[3]=track;call.r[4]=1;call.ps0[1]=call.ps1[1]=active?.1:.05;
     ssne_call(call,0x801114B4u);combo_music_active=active;

@@ -233,9 +233,12 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
         writes.push_back({object+0x1C,uint32_t(std::get<int64_t>(e.properties.at("part_flags"))),4});
         writes.push_back({binding->model+0x30,uint32_t(std::get<int64_t>(e.properties.at("part_mask"))),4});
     }
-    if(!match_native_pickup_metadata(object,e,error))return false;
-    if(!validate_pickup_glow_metadata(e,error))return false;
-    if(e.properties.contains("rotor_visible")){
+    // Validate required groups up front only for their owning classes. The
+    // field loop below still rejects misplaced or incomplete optional groups.
+    const bool custom_pickup=pickup && e.definition==54;
+    if(custom_pickup && !match_native_pickup_metadata(object,e,error))return false;
+    const bool rotor_group=e.kind==EntityKind::Enemy && e.definition==20 && e.properties.contains("rotor_visible");
+    if(rotor_group){
         const auto child=readable(object,0x250)?mem_read32(object+0x24C):0;const auto rotor=native_render_binding(child,EntityKind::Pickup);
         const auto* visible=std::get_if<int64_t>(&e.properties.at("rotor_visible"));const auto mask=e.properties.find("rotor_mask");
         if(e.kind!=EntityKind::Enemy || e.definition!=20 || !readable(child,0x118) || mem_read32(child+0x48)!=0x8020B228u || !rotor || !rotor->model || !visible || *visible<0 || *visible>1 || mask==e.properties.end() || !std::holds_alternative<int64_t>(mask->second) || std::get<int64_t>(mask->second)<0 || uint64_t(std::get<int64_t>(mask->second))>UINT32_MAX)return fail("Invalid native propeller binding/visibility");
@@ -244,7 +247,7 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
             for(unsigned col=0;col<4;++col){const float value=(*values)[col];if(!std::isfinite(value) || std::abs(value)>1000000.f)return fail("Invalid native propeller matrix");writes.push_back({rotor->matrix+row*16+col*4,f2u(value),4});}
             writes.push_back({child+0x20+row*4,f2u((*values)[3]),4});
         }
-    }else if(e.properties.contains("rotor_mask") || e.properties.contains("rotor_row0") || e.properties.contains("rotor_row1") || e.properties.contains("rotor_row2"))return fail("Propeller matrix has no visibility state");
+    }
     const bool brush=e.kind==EntityKind::Door && e.definition==1;
     const bool destructible=e.kind==EntityKind::Destructible && (e.definition==1 || e.definition==2);
     const bool trigger=e.kind==EntityKind::Mission && e.definition==1;
@@ -278,22 +281,29 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
     }
     // Non-player body fields are rejected by the schema loop below. Do not
     // repeatedly search for twelve absent player-only fields on every prop.
+    bool has_render=false;
     for(unsigned model_index=0;model_index<(player?4u:1u);++model_index){
     const auto& names=render_property_names()[model_index];
     if(auto visibility=e.properties.find(names.visible);visibility!=e.properties.end()){
+        if(!model_index)has_render=true;
         if(model_index && !player)return fail("Body render pose targets another class");
         const auto* visible=std::get_if<int64_t>(&visibility->second);const auto binding=native_render_binding(object,e.kind,model_index);
         if(!visible || *visible<0 || *visible>1 || (!binding && !(player && defer_presentation)))return fail("Invalid native render visibility/binding");
-        unsigned rows=0;for(unsigned row=0;row<3;++row)rows+=e.properties.contains(names.rows[row]);
+        std::array<const Property*,3> matrix{};
+        unsigned rows=0;
+        for(unsigned row=0;row<3;++row){
+            const auto field=e.properties.find(names.rows[row]);
+            if(field!=e.properties.end()){matrix[row]=&field->second;++rows;}
+        }
         if((rows!=0 && rows!=3) || (*visible && rows!=3))return fail("Incomplete native render pose");
         if(!(player && defer_presentation) && !binding->model && *visible){
             error="Visible native model is missing locally: entity="+std::to_string(e.id)+" kind="+std::to_string(unsigned(e.kind))+" definition="+std::to_string(e.definition)+" object="+std::to_string(object)+" part="+std::to_string(model_index);return false;
         }
         if(!(player && defer_presentation) && binding->model)visible_write(binding->model,uint32_t(*visible),player);
-        for(unsigned row=0;row<rows;++row){auto* values=std::get_if<std::array<float,4>>(&e.properties.at(names.rows[row]));if(!values)return fail("Invalid render matrix type");
+        for(unsigned row=0;row<rows;++row){auto* values=std::get_if<std::array<float,4>>(matrix[row]);if(!values)return fail("Invalid render matrix type");
             for(unsigned col=0;col<4;++col){if(!std::isfinite((*values)[col]) || std::abs((*values)[col])>1000000.f)return fail("Invalid render matrix coefficient");if(!(player && defer_presentation) && binding->model)writes.push_back({binding->matrix+row*16+col*4,f2u((*values)[col]),4,0,player});}
         }
-    }else for(unsigned row=0;row<3;++row)if(e.properties.contains(names.rows[row]))return fail("Render pose has no visibility state");
+    }else if(model_index)for(unsigned row=0;row<3;++row)if(e.properties.contains(names.rows[row]))return fail("Render pose has no visibility state");
     }
     const auto camera=player?mem_read32(object+0x368):0;
     // The CameraRows case rejects non-player input; its storage is never
@@ -302,7 +312,8 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
     if(matrix_rows && (matrix_rows!=3 || !player || mem_read32(0x80000000u)!=0x47334250u || !readable(camera,0x100) || mem_read32(camera)!=0x80210880u || mem_read32(camera+4)!=object)){
         error="Incomplete or invalid native camera binding: entity="+std::to_string(e.id)+" object="+std::to_string(object)+" slot="+std::to_string(player?mem_read32(object+0x17C):max_players)+" camera="+std::to_string(camera)+" vtable="+std::to_string(readable(camera,8)?mem_read32(camera):0)+" owner="+std::to_string(readable(camera,8)?mem_read32(camera+4):0)+" rows="+std::to_string(matrix_rows);return false;
     }
-    if(auto slot_property=e.properties.find("weapon_model_slot");slot_property!=e.properties.end()) {
+    const auto slot_property=player?e.properties.find("weapon_model_slot"):e.properties.end();
+    if(slot_property!=e.properties.end()) {
         const auto* slot=std::get_if<int64_t>(&slot_property->second);
         const auto visibility_property=e.properties.find("weapon_model_visibility");
         const auto* visibility=visibility_property==e.properties.end()?nullptr:std::get_if<std::vector<int64_t>>(&visibility_property->second);
@@ -365,6 +376,7 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
     // property. A plan cannot mutate RAM, so validate each group once rather
     // than repeating its resource/schema walk for every member of the group.
     bool notice_checked=false,corpse_checked=false,hint_checked=false,combo_checked=false,weapon_bar_checked=false;
+    bool has_position=false;
     for(const auto& [key,value]:e.properties) {
         if(player_movement_metadata(e.kind,key)){
             if(!replica_detail::valid_player_movement_metadata(e.kind,key,value))
@@ -435,7 +447,7 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
             continue;
         }
         case PlanField::WeaponModel: {
-            if(!e.properties.contains("weapon_model_slot") || ((key.starts_with("weapon_model0_row") || key.starts_with("weapon_model1_row")) && (key.size()!=18 || key.back()<'0' || key.back()>'2')))return fail("Unsupported weapon model presentation property");
+            if(slot_property==e.properties.end() || ((key.starts_with("weapon_model0_row") || key.starts_with("weapon_model1_row")) && (key.size()!=18 || key.back()<'0' || key.back()>'2')))return fail("Unsupported weapon model presentation property");
             continue;
         }
         case PlanField::MarkerAnimation: {
@@ -445,7 +457,9 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
         }
         case PlanField::Marker: {if(!marker)return fail("Marker state targets another class");continue;
         }
-        case PlanField::Render: {continue;
+        case PlanField::Render: {
+            if(!has_render)return fail("Render pose has no visibility state");
+            continue;
         }
         case PlanField::BodyRender: {
             const auto suffix=key.substr(13);if(!player || (suffix!="visible" && suffix!="row0" && suffix!="row1" && suffix!="row2"))return fail("Unsupported body render field");continue;
@@ -690,6 +704,7 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
             break;
         }
         case PlanField::Position: {
+            has_position=true;
             const auto* p=std::get_if<std::array<float,3>>(&value);if(!p || !coordinates(*p))return fail("Invalid replica position");
             // Native setter 8009C300 uses +20; 80089358 copies that position
             // to +74 for the following actor update. Other classes have different fields here.
@@ -738,6 +753,7 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
             break;
         }
         case PlanField::PickupIdentity: {
+            if(!custom_pickup)return fail("Custom pickup metadata targets another class");
             // Immutable creation identity was validated against the original
             // native configuration before staging any memory writes.
             break;
@@ -749,6 +765,7 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
             break;
         }
         case PlanField::GlowPose: {
+            if(!validate_pickup_glow_metadata(e,error))return false;
             const auto* pose=std::get_if<std::vector<float>>(&value);const auto glow=pickup?native_pickup_glow_binding(object):std::nullopt;
             if(!glow || !pose || (!pose->empty() && !glow->model))return fail("Invalid pickup glow pose/binding id="+std::to_string(e.id)+" definition="+std::to_string(e.definition));
             for(unsigned i=0;i<pose->size();++i){const auto v=(*pose)[i];if(!std::isfinite(v) || std::abs(v)>1000000.f)return fail("Invalid pickup glow coefficient");if(glow->model)writes.push_back({glow->matrix+i*4,f2u(v),4,0,true});}
@@ -767,12 +784,14 @@ bool build_writes(const EntityState& e,uint32_t object,std::vector<Write>& write
         }
         case PlanField::BossParts: {if(!validate_native_boss_parts(e,error))return false;continue;}
         case PlanField::NpcPiece: {if(e.kind!=EntityKind::Physics || e.definition!=5)return fail("Part field targets another class");continue;}
-        case PlanField::Rotor: {continue;
+        case PlanField::Rotor: {
+            if(!rotor_group)return fail("Propeller matrix has no visibility state");
+            continue;
         }
         default: return fail("Native property schema is not supported: update adapter before applying it");
         }
     }
-    if(!e.properties.contains("position"))return fail("Replica transform is missing");return true;
+    if(!has_position)return fail("Replica transform is missing");return true;
 }
 }
 namespace {

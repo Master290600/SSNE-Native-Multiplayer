@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <mutex>
 #include <stdexcept>
@@ -35,6 +36,34 @@ int texture_map=-1,texture_coord=-1;
 std::vector<std::shared_ptr<const gx::Texture>> software_kept;
 
 bool valid_image(const CustomCrosshairImage& i){return i.width&&i.height&&i.width<=1024&&i.height<=1024&&i.left<i.right&&i.top<i.bottom&&i.right<=i.width&&i.bottom<=i.height&&i.rgba.size()==size_t(i.width)*i.height*4;}
+// Reduce coverage in straight RGBA while weighting the colors by opacity.
+void build_crosshair_mips(gx::Texture& texture) {
+    if (texture.w != texture.h || texture.w < 128 || !std::has_single_bit(unsigned(texture.w))) return;
+    texture.mips.reserve(std::bit_width(unsigned(texture.w)) - 1);
+    const auto* previous = &texture.rgba;
+    for (unsigned width = unsigned(texture.w); width > 1; width /= 2) {
+        const unsigned half = width / 2;
+        auto& next = texture.mips.emplace_back(size_t(half) * half);
+        for (unsigned y = 0; y < half; ++y) {
+            for (unsigned x = 0; x < half; ++x) {
+                const auto* first = previous->data() + size_t(2 * y) * width + 2 * x;
+                const uint32_t samples[]{first[0], first[1], first[width], first[width + 1]};
+                unsigned alpha = 0, rgb[3]{};
+                for (uint32_t pixel : samples) {
+                    const unsigned coverage = pixel >> 24;
+                    alpha += coverage;
+                    for (unsigned c = 0; c < 3; ++c) rgb[c] += coverage * ((pixel >> (c * 8)) & 255);
+                }
+                if (!alpha) continue;
+                uint32_t color = ((alpha + 2) / 4) << 24;
+                for (unsigned c = 0; c < 3; ++c) color |= ((rgb[c] + alpha / 2) / alpha) << (c * 8);
+                next[size_t(y) * half + x] = color;
+            }
+        }
+        previous = &next;
+    }
+}
+
 void emit(uint64_t ticket){
     gx_fifo_write(gx::kCrosshairOpcode,1);gx_fifo_write(gx::kCrosshairMagic,1);
     gx_fifo_write(uint32_t(ticket>>32),4);gx_fifo_write(uint32_t(ticket),4);
@@ -64,7 +93,9 @@ void set_custom_crosshair(const CustomCrosshairConfig& cfg){
                     const uint32_t a=(unsigned(alpha)*unsigned(opacity)+50)/100;
                     texture->rgba[n]=uint32_t(image.rgba[k])|(uint32_t(image.rgba[k+1])<<8)|(uint32_t(image.rgba[k+2])<<16)|(a<<24);
                 }
-                if(!nonzero)throw std::invalid_argument("Invalid custom crosshair image");next->texture=std::move(texture);
+                if(!nonzero)throw std::invalid_argument("Invalid custom crosshair image");
+                build_crosshair_mips(*texture);
+                next->texture=std::move(texture);
             }
         }else if(previous&&previous->image==cfg.image&&previous->opacity==opacity)next->texture=previous->texture;
     }catch(...){next.reset();}
@@ -139,7 +170,7 @@ void custom_crosshair_reset_stream(){
 void custom_crosshair_apply_cfg(DrawCfg& c){
     if(!prepared||!current||texture_map<0||texture_coord<0)return;
     c.tex[texture_map]=current->texture.get();c.wrap_s[texture_map]=c.wrap_t[texture_map]=0;
-    c.linear[texture_map]=true;c.min_filter[texture_map]=4;
+    c.linear[texture_map]=true;c.min_filter[texture_map]=current->texture->mips.empty()?4:6;
     c.su_s[texture_coord]=float(current->image->width);c.su_t[texture_coord]=float(current->image->height);
     // PNGs carry smooth alpha, unlike a console cutout. Keep zero-alpha depth
     // behavior while allowing all visible alpha values and normal alpha blending.

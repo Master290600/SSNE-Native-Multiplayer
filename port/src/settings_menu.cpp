@@ -1,4 +1,5 @@
 #include "settings_menu.h"
+#include "discord_presence.h"
 #include "settings_menu_i18n.h"
 #include "mod_menu.h"
 
@@ -260,8 +261,11 @@ bool tab_graphics(Settings& s, const MenuInfo& info) {
     struct RendererChoice { const char* value; const char* label; };
     static constexpr RendererChoice renderers[] = {
         {"gpu", "GPU (OpenGL 3.3)"},
+#ifdef SSNE_NATIVE_VULKAN
+        {"vulkan-native", "Vulkan"},
+#endif
 #ifdef _WIN32
-        {"vulkan", "Vulkan (experimental)"},
+        {"zink", "Mesa Zink (OpenGL over Vulkan)"},
 #endif
         {"software", "Software (CPU)"},
     };
@@ -278,7 +282,7 @@ bool tab_graphics(Settings& s, const MenuInfo& info) {
         ImGui::EndCombo();
     }
     trace_crosshair_widget("renderer");
-    const char* active=info.gpu_active ? (info.vulkan_active?"vulkan":"gpu") : "software";
+    const char* active=info.native_vulkan_active ? "vulkan-native" : info.gpu_active ? (info.zink_active?"zink":"gpu") : "software";
     if(s.renderer!=active)menu_ui::TextColored(kWarn,"Takes effect the next time you start the game.");
     if(info.gpu_active)menu_ui::TextColored(kDim,"Running: %s",info.renderer_info.c_str());
     else menu_ui::TextColored(kDim,"Running: software renderer");
@@ -430,11 +434,12 @@ bool tab_graphics(Settings& s, const MenuInfo& info) {
              "Native: renders at exactly the size the game is shown at (e.g. 1920x1080 in widescreen gameplay on a\n"
              "1080p screen) - the sharpest image without scaling; GPU cost between 2x and 3x on a 1080p screen.\n"
              "1x-8x: multiples of the GameCube's 640x448 (scaled to your window).");
-        if (s.scale == 0 && info.current_scale > 0)
-            menu_ui::TextColored(kDim, "Now rendering at %dx (%dx%d)", info.current_scale, 640 * info.current_scale,
-                               448 * info.current_scale);
-        else if (s.scale < 0 && info.native_h > 0)
-            menu_ui::TextColored(kDim, "Now rendering at %dx%d", info.out_w, info.out_h);
+        if (info.out_w > 0 && info.out_h > 0) {
+            if (s.scale < 0 && info.native_h > 0)
+                menu_ui::TextColored(kDim, "Now rendering at %dx%d", info.out_w, info.out_h);
+            else if (info.current_scale > 0)
+                menu_ui::TextColored(kDim, "Now rendering at %dx (%dx%d)", info.current_scale, info.out_w, info.out_h);
+        }
         if (info.gpu_ms > 0) {
             if (s.scale == 0) { ImGui::SameLine(); menu_ui::TextColored(kDim, " -  GPU %.1f ms per frame", info.gpu_ms); }
             else menu_ui::TextColored(info.gpu_ms > 14.f ? kWarn : kDim, "GPU %.1f ms per frame%s", info.gpu_ms,
@@ -585,6 +590,18 @@ bool tab_keyboard(Settings& s) {
 bool tab_players(Settings& s, const MenuInfo& info) {
     ImGui::PushTextWrapPos(0.f);
     bool ch = false;
+#ifdef _WIN32
+    ch|=menu_ui::Checkbox("Discord Rich Presence###discord_presence",&s.discord_presence);
+    trace_crosshair_widget("discord_presence");
+    help("Show the game and elapsed time on Discord. Requires the desktop app and activity sharing.");
+    if(s.discord_presence) {
+        const auto state=discord::status.load();
+        const char* message=state==discord::Status::active ? "Connected to Discord" :
+            state==discord::Status::unconfigured ? "Discord application ID missing" :
+            state==discord::Status::rejected ? "Discord rejected the activity" : "Waiting for Discord";
+        menu_ui::TextColored(state==discord::Status::rejected || state==discord::Status::unconfigured ? kWarn : kDim,"%s",menu_ui::text(message));
+    }
+#endif
     if(info.network) menu_ui::TextWrapped("This PC controls one online player. Network coop supports up to eight players, versus up to four. Enabled controllers and keyboard/mouse control your own player.");
     ch|=menu_ui::Checkbox("Compact team HUD###team_hud",&s.team_hud);trace_crosshair_widget("team_hud");
     help("Show teammates' health, armor and distance during cooperative play. This changes only your screen.");
@@ -674,8 +691,8 @@ bool draw_player_cheats(Settings& s, const MenuInfo& info, const ssne::ModState&
         help("How much damage Sam's weapons do. 100% is the game's own damage.");
         ch |= menu_ui::Checkbox("Unlock everything", &s.cheat_unlock_all);
         trace_crosshair_widget("cheat_unlock",cheats_enabled);
-        help("The 10 lost levels, the gallery and the game's own treasure cheats, as if all the treasure had\n"
-             "been collected. Nothing is written to the memory card: turned off, they are locked again.");
+        help("All original, lost and Extended levels, the gallery and treasure cheats.\n"
+             "Switch off to use your saved progress again.");
     }
     ImGui::EndDisabled();
     const bool can_reset = !client && (info.cheats_available || state.active);

@@ -1,4 +1,4 @@
-SSNE-RECOOP-Native 1.2.8.9 · Multiplayer-Build 269 · Windows x64
+SSNE-RECOOP-Native 1.2.9.1 · Multiplayer-Build 269 · Windows x64
 
 Spiel installieren
 
@@ -11,11 +11,11 @@ Für die Kartenbearbeitung und einen erneuten Build öffnest du SSNE-RECOOP-Nati
 
 Mit „Create desktop shortcut to game“ legst du eine Desktop-Verknüpfung an, die das Spiel direkt startet. Bei einer Neuinstallation entsteht sie nach dem erfolgreichen Build.
 
-Die Windows-PAL-Fassung verwendet standardmäßig OpenGL. Öffne im Spiel mit F12 die Einstellungen, wähle unter „Grafik“ beim Renderer „Vulkan (experimentell)“ und starte das Spiel neu. Die Auswahl gilt auch beim Start über die Desktop-Verknüpfung. Der Ordner Vulkan gehört neben die Spiel-EXE und enthält Mesa Zink.
+OpenGL ist voreingestellt. Für Vulkan wähle unter F12 > Grafik den Renderer „Vulkan“ und starte das Spiel neu. Mesa Zink ist separat aufgeführt. Behalte die Ordner Vulkan und VulkanNative neben dem Launcher.
 
 Eine vorhandene Installation aktualisieren
 
-Schließe das Spiel und öffne den Launcher. Bestätige das angebotene Update auf 1.2.8.9. Der Launcher startet dabei neu. Wähle „Update Game“, falls der Launcher anschließend zum Neubau auffordert. In RecompLauncher kannst du Easy Setup erneut starten. Deine Spielstände und Einstellungen bleiben dabei erhalten. Dieser Build verwendet Multiplayer-Protokoll 72. Aktualisiere alle Teilnehmer einer Online-Runde auf dieselbe Version.
+Schließe das Spiel und öffne den Launcher. Bestätige das angebotene Update auf 1.2.9.1. Der Launcher startet dabei neu. Wähle „Update Game“, falls der Launcher anschließend zum Neubau auffordert. In RecompLauncher kannst du Easy Setup erneut starten. Deine Spielstände und Einstellungen bleiben dabei erhalten. Dieser Build verwendet Multiplayer-Protokoll 72. Aktualisiere alle Teilnehmer einer Online-Runde auf dieselbe Version.
 
 Granaten-Pickups
 

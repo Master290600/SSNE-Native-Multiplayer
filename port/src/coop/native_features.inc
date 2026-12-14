@@ -8,6 +8,47 @@ int64_t feature_integer(const Properties& fields,const char* key,int64_t fallbac
 std::string feature_time(uint64_t milliseconds){
     const auto seconds=milliseconds/1000;return std::to_string(seconds/60)+":"+(seconds%60<10?"0":"")+std::to_string(seconds%60);
 }
+shop::Result grant_shop_item(PPCContext& ctx,uint32_t actor,const shop::Item& item){
+    const auto valid=[](uint32_t p,unsigned n){return p>=0x80000000u && p<=ssne::guest_ram_end()-n;};
+    if(!valid(actor,0x790) || !ssne::native_player_collision_radius(actor) ||
+       !(u2f(mem_read32(actor+0xCC))>0.f) || mem_read32(actor+0x328))return shop::Unavailable;
+    std::string error;
+    if(item.kind==shop::Kind::Colt){
+        if(mem_read32(actor+0x4DC)>=2)return shop::Full;
+        return grant_native_second_colt(ctx,actor)?shop::Bought:shop::Unavailable;
+    }
+    if(item.kind==shop::Kind::Power){
+        std::vector<float> powers(18);
+        for(unsigned i=0;i<6;++i){
+            const auto at=actor+0x61C+i*16;
+            if(mem_read32(at)){
+                if(i==item.slot)return shop::Full;
+                powers[3*i]=1; powers[3*i+1]=u2f(mem_read32(at+4)); powers[3*i+2]=float(bool(mem_read32(at+8)));
+            }
+        }
+        powers[3*item.slot]=1;
+        powers[3*item.slot+1]=float(item.amount);
+        if(!apply_native_powerups(ctx,actor,powers,error) || !mem_read32(actor+0x61C+item.slot*16))return shop::Unavailable;
+        return shop::Bought;
+    }
+    // Use this player's actual ammo channel and cap. Leave the currently
+    // selected model alone until the player switches using the stock wheel.
+    if(!validate_native_weapon_selection(actor,item.slot,error))return shop::Unavailable;
+    const auto entry=actor+0x4BC+24*item.slot,instance=mem_read32(entry),inventory=mem_read32(actor+0x5E8);
+    if(item.kind==shop::Kind::Ammo && !mem_read32(entry+16))return shop::Unavailable;
+    const auto config=mem_read32(instance+0x1D0);
+    if(!valid(config,60) || !valid(inventory,0xD8) || mem_read32(instance+0x1D4)!=actor ||
+       mem_read32(instance+0x1B0)!=inventory)return shop::Unavailable;
+    const auto index=mem_read32(config+0x38);
+    if(index>=18)return shop::Unavailable;
+    const auto ammo=inventory+index*2;
+    const unsigned current=mem_read16(ammo),limit=mem_read16(ammo+0xB4);
+    if(!limit)return shop::Unavailable;
+    if(current>=limit && mem_read32(entry+16))return shop::Full;
+    if(item.kind==shop::Kind::Weapon && !mem_read32(entry+16))mem_write32(entry+16,1);
+    if(current<limit)mem_write16(ammo,uint16_t(std::min(limit,current+item.amount)));
+    return shop::Bought;
+}
 bool feature_menu(){return ssne::local_pause_menu_open() || ssne::local_information_open() || native_frontend_visible() || ssne::native_results_presenting() || ssne::native_cutscene_presenting() || ssne::native_movie_presenting();}
 }
 void NativeSession::configure_survival_start(){setup_["Session.Survival.Active"]=int64_t(1);setup_["Session.CustomMode"]=int64_t(5);}
@@ -35,7 +76,15 @@ bool NativeSession::update_survival_round(PPCContext& ctx,const NativeWorldSampl
     if(!ssne::native_survival_resources_ready()){const auto why=ssne::native_survival_resource_error();if(!why.empty())report("Survival resource loading: "+why);return false;}
     if(survival_native_epoch_!=sample.epoch){
         survival_native_epoch_=sample.epoch;survival_clock_ms_=0;survival_kills_=0;survival_spawn_counter_=0;survival_monsters_.clear();
-        SurvivalConfig config;config.enemy_multiplier=native_frontend_options().enemies;
+        const auto options=native_frontend_options();
+        shop_active_=options.survival_shop;
+        shop_powerups_=feature_integer(setup_,"Session.Survival.AllowPowerUps",1)!=0;
+        wallets_={};
+        shop_kills_=ssne::combat_hud::enemy_kills;
+        server_->take_orders();
+        SurvivalConfig config;config.enemy_multiplier=options.enemies;config.chain_waves=options.survival_chain_waves;
+        const auto nonce=uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+        config.seed^=uint32_t(nonce)^uint32_t(nonce>>32);
         for(unsigned char c:level_)config.seed=(config.seed^c)*16777619u;
         // Shortened timings exist only in an explicitly hidden owned test.
         if(env_requested("SSNE_TEST_HIDDEN") && env_requested("SSNE_TEST_SURVIVAL_SHORT")){config.countdown_ms=1200;config.wave_ms=6000;config.restart_ms=3000;config.spawn_ms=500;config.alive_cap=12;}
@@ -43,6 +92,8 @@ bool NativeSession::update_survival_round(PPCContext& ctx,const NativeWorldSampl
         if(log_)log_("[survival-round-ready] level="+level_+" epoch="+std::to_string(sample.epoch)+" resources="+std::to_string(ssne::native_survival_resources_ready()));
     }
     const auto people=server_->participants();SurvivalObservation observation;observation.now_ms=uint64_t(survival_clock_ms_);observation.voluntary_spectators=server_->voluntary_spectator_mask();
+    const auto* arena=find_custom_level(level_);
+    const bool villa=arena && arena->id=="survival_02_villa" && arena->base_level=="Rlevel1_1";
     std::array<ssne::NativeSurvivalPoint,max_players> positions{};
     std::vector<ssne::NativeSurvivalPoint> occupied;
     for(unsigned slot=0;slot<capacity_;++slot){const auto& person=people[slot];if(!person.connected)continue;
@@ -51,6 +102,18 @@ bool NativeSession::update_survival_round(PPCContext& ctx,const NativeWorldSampl
         if(ssne::native_player_collision_radius(actor) && u2f(mem_read32(actor+0xCC))>0.f && !mem_read32(actor+0x328) && !ssne::native_party_spawn_waiting(actor)){
             observation.alive|=uint8_t(1u<<slot);
             positions[slot]={u2f(mem_read32(actor+0x20)),u2f(mem_read32(actor+0x24)),u2f(mem_read32(actor+0x28))};
+            // The outer wall at Z=-40 has no floor beyond it. Very strong
+            // knockback can clear it even with the story gates shut. Restore
+            // only live Villa players, retaining inventory, health and score.
+            auto& p=positions[slot];
+            if(villa && (p[1]<-9.f || p[2]<-41.f)){
+                p={206.f+float(slot%4)*3.f,-3.5f,48.f+float(slot/4)*4.f};
+                for(unsigned axis=0;axis<3;++axis){
+                    mem_write32(actor+0x20+axis*4,f2u(p[axis]));
+                    mem_write32(actor+0x298+axis*4,0);
+                }
+                if(log_)log_("[survival-villa] recovered outside courtyard slot="+std::to_string(slot));
+            }
         }
     }
     unsigned new_kills=0;
@@ -64,11 +127,43 @@ bool NativeSession::update_survival_round(PPCContext& ctx,const NativeWorldSampl
         const auto hp=e.properties.find("health");const auto* health=hp==e.properties.end()?nullptr:std::get_if<float>(&hp->second);
         if(health && *health>0.f){++observation.live_enemies;occupied.push_back(std::get<std::array<float,3>>(e.properties.at("position")));}
     }
-    observation.confirmed_kills=new_kills;survival_.set_enemy_multiplier(native_frontend_options().enemies);
+    observation.confirmed_kills=new_kills;
+    const auto options=native_frontend_options();
+    survival_.set_enemy_multiplier(options.enemies);
+    survival_.set_chain_waves(options.survival_chain_waves);
     const auto before=survival_.state();const auto step=survival_.advance(observation);
     uint8_t locked=0;if(step.state.phase==SurvivalPhase::Running || step.state.phase==SurvivalPhase::Defeat)locked=uint8_t(observation.connected&~step.state.playing_mask);
     server_->set_spectator_lock(locked);
     bool changed=false;
+    if(shop_active_){
+        // Both timed and chained waves pay at the host's wave transition.
+        // Starting wave one after countdown is not a completed wave.
+        const auto waves=before.phase==SurvivalPhase::Running && step.state.wave>before.wave
+            ? step.state.wave-before.wave : 0u;
+        for(unsigned slot=0;slot<capacity_;++slot){
+            const auto kills=ssne::combat_hud::enemy_kills[slot];
+            const auto personal=kills>shop_kills_[slot]?kills-shop_kills_[slot]:0;
+            if(before.phase==SurvivalPhase::Running && survival_.playing(slot,people[slot].id.generation) &&
+               (personal || waves)){
+                wallets_[slot].credit(personal,waves);
+                if(log_)log_("[survival-credit] slot="+std::to_string(slot)+" kills="+std::to_string(personal)+
+                    " waves="+std::to_string(waves)+" balance="+std::to_string(wallets_[slot].balance));
+            }
+            shop_kills_[slot]=kills;
+        }
+        for(const auto& order:server_->take_orders()){
+            const auto slot=order.player.slot;
+            if(slot>=capacity_ || order.epoch!=epoch_ || order.round!=step.state.round ||
+               !survival_.playing(slot,order.player.generation) || people[slot].id!=order.player ||
+               !people[slot].ready || people[slot].afk || people[slot].spectator)continue;
+            const auto actor=mem_read32(ssne::native_party_registry()+slot*4);
+            changed|=wallets_[slot].buy(order,shop_powerups_,[&](const auto& item){
+                return grant_shop_item(ctx,actor,item);
+            });
+            if(log_)log_("[survival-shop] slot="+std::to_string(slot)+" item="+std::to_string(order.item)+
+                " result="+std::to_string(wallets_[slot].result)+" balance="+std::to_string(wallets_[slot].balance));
+        }
+    }
     if(step.restart_due){
         // A defeated player can own a local pause/quit-confirmation GUI.
         // Keep its spectator lock and actor intact until that GUI is
@@ -103,6 +198,7 @@ bool NativeSession::update_survival_round(PPCContext& ctx,const NativeWorldSampl
             changed=true;
         }
         survival_monsters_.clear();survival_kills_=0;survival_.restart(observation.now_ms);
+        wallets_={};shop_kills_=ssne::combat_hud::enemy_kills;
         locked=0;
         server_->set_spectator_lock(locked);
         if(log_)log_("[survival-round-restart] round="+std::to_string(survival_.state().round));
@@ -115,11 +211,19 @@ bool NativeSession::update_survival_round(PPCContext& ctx,const NativeWorldSampl
             if(targets&(1u<<slot))living.push_back(positions[slot]);
         for(const auto& request:step.spawns){
             bool success=false;std::string why;ssne::NativeSurvivalPoint position{};
-            if(!living.empty() && ssne::choose_native_survival_spawn(ctx,request.definition,living,occupied,++survival_spawn_counter_,position,why)){
+            if(!living.empty() && ssne::choose_native_survival_spawn(ctx,request.definition,living,occupied,++survival_spawn_counter_,position,why,villa)){
                 EntityState seed;seed.id=(uint64_t(1)<<62)|survival_spawn_counter_;seed.kind=EntityKind::Enemy;seed.definition=request.definition;seed.properties={{"position",position},{"spawn_position",position}};
                 if(const auto actor=create_native_enemy(ctx,seed,why)){
                     success=true;changed=true;occupied.push_back(position);const auto id=native_.local_entity_id(actor);if(id)survival_monsters_[id]=true;
-                    if(log_)log_("[survival-spawn] round="+std::to_string(step.state.round)+" wave="+std::to_string(step.state.wave)+" type="+std::to_string(request.definition)+" entity="+std::to_string(id)+" actor="+std::to_string(actor));
+                    if(log_){
+                        float nearest=std::numeric_limits<float>::max();
+                        for(const auto& player:living)
+                            nearest=std::min(nearest,std::hypot(position[0]-player[0],position[2]-player[2]));
+                        log_("[survival-spawn] round="+std::to_string(step.state.round)+" wave="+std::to_string(step.state.wave)+
+                             " type="+std::to_string(request.definition)+" entity="+std::to_string(id)+" actor="+std::to_string(actor)+
+                             " player_distance="+std::to_string(nearest)+" x="+std::to_string(position[0])+
+                             " y="+std::to_string(position[1])+" z="+std::to_string(position[2]));
+                    }
                 }
             }
             survival_.finish_spawn(request.ticket,success);
@@ -134,6 +238,20 @@ void NativeSession::publish_survival(Properties& mission)const{
     mission["Session.Survival.Active"]=int64_t(1);mission["Session.CustomMode"]=int64_t(5);
     for(auto [key,value]:std::initializer_list<std::pair<const char*,uint64_t>>{{"Phase",unsigned(s.phase)},{"Round",s.round},{"Wave",s.wave},{"TimeMS",s.survival_ms},{"BestMS",s.best_ms},{"RemainingMS",s.phase_remaining_ms},{"WaveRemainingMS",s.wave_remaining_ms},{"Spawned",s.total_spawned},{"Kills",s.kills},{"Enemies",s.active_enemies},{"PlayingMask",s.playing_mask},{"WaitingMask",s.waiting_mask},{"EliminatedMask",s.eliminated_mask}})mission[std::string("Session.Survival.")+key]=int64_t(value);
     mission["Session.EnemyMultiplier"]=int64_t(survival_.config().enemy_multiplier);
+    mission.erase(shop::key);
+    if(shop_active_ && s.phase==SurvivalPhase::Running){
+        std::vector<int64_t> rows(2+shop::stride*max_players);
+        rows[0]=s.round;rows[1]=shop_powerups_;
+        for(unsigned slot=0;slot<capacity_;++slot)if(s.playing_mask&(1u<<slot)){
+            const auto i=2+shop::stride*slot;
+            rows[i]=int64_t(s.member_generations[slot]);
+            rows[i+1]=wallets_[slot].balance;
+            rows[i+2]=wallets_[slot].serial;
+            rows[i+3]=wallets_[slot].result;
+        }
+        mission[shop::key]=std::move(rows);
+    }
+    mission["Session.Survival.ChainWaves"]=int64_t(survival_.config().chain_waves);
 }
 ssne::PadState NativeSession::spectator_input(PPCContext& ctx,uint64_t epoch,PlayerId own,const std::array<Participant,max_players>& people,const ssne::PadState& input){
     std::array<SpectatorTarget,max_players> candidates{};
@@ -163,7 +281,8 @@ void NativeSession::update_feature_hud(PPCContext& ctx){
         const auto state=server_?server_->latest_world():client_->latest_world();const auto own=server_?server_->status().player:client_->status().player;
         if(state){
             std::ofstream out("multiplayer-feature-state.json.pending",std::ios::binary|std::ios::trunc);
-            out<<"{\"frame\":"<<state->tick<<",\"scene\":"<<mem_read32(ssne::game_address(0x802DB0E0))<<",\"level\":\""<<state->level<<"\",\"native_mode\":"<<mem_read32(ctx.r[13]-0x69d4)<<",\"runtime_ready\":"<<(server_?host_ready_:client_ready_)<<",\"feature_menu\":"<<feature_menu()<<",\"spectator_menu\":"<<ssne::native_spectator_menu_open()<<",\"survival_enabled\":"<<survival_enabled_<<",\"phase\":"<<feature_integer(state->mission,"Session.Survival.Phase")<<",\"wave\":"<<feature_integer(state->mission,"Session.Survival.Wave")<<",\"elapsed_ms\":"<<feature_integer(state->mission,"Session.Survival.TimeMS")<<",\"remaining_ms\":"<<feature_integer(state->mission,"Session.Survival.RemainingMS")<<",\"wave_remaining_ms\":"<<feature_integer(state->mission,"Session.Survival.WaveRemainingMS")<<",\"alive_enemies\":"<<feature_integer(state->mission,"Session.Survival.Enemies")<<",\"spawned\":"<<feature_integer(state->mission,"Session.Survival.Spawned")<<",\"kills\":"<<feature_integer(state->mission,"Session.Survival.Kills")<<",\"round_id\":"<<feature_integer(state->mission,"Session.Survival.Round")<<",\"playing_mask\":"<<feature_integer(state->mission,"Session.Survival.PlayingMask")<<",\"lock_mask\":"<<feature_integer(state->mission,"Session.Spectators.LockMask")<<",\"local_spectator\":"<<(own.slot<8 && state->players[own.slot].spectator)<<",\"target_slot\":"<<(spectator_target_?spectator_target_->slot:8)<<",\"spectator_render_frames\":"<<spectator_render_frames_<<",\"resources_ready\":"<<ssne::native_survival_resources_ready()<<",\"enemies\":[";
+            const auto view=shop::view(*state,own);
+            out<<"{\"shop\":"<<bool(view.round)<<",\"credits\":"<<view.credits<<",\"receipt\":"<<view.serial<<",\"result\":"<<view.result<<",\"frame\":"<<state->tick<<",\"scene\":"<<mem_read32(ssne::game_address(0x802DB0E0))<<",\"level\":\""<<state->level<<"\",\"native_mode\":"<<mem_read32(ctx.r[13]-0x69d4)<<",\"runtime_ready\":"<<(server_?host_ready_:client_ready_)<<",\"feature_menu\":"<<feature_menu()<<",\"spectator_menu\":"<<ssne::native_spectator_menu_open()<<",\"survival_enabled\":"<<survival_enabled_<<",\"phase\":"<<feature_integer(state->mission,"Session.Survival.Phase")<<",\"wave\":"<<feature_integer(state->mission,"Session.Survival.Wave")<<",\"elapsed_ms\":"<<feature_integer(state->mission,"Session.Survival.TimeMS")<<",\"remaining_ms\":"<<feature_integer(state->mission,"Session.Survival.RemainingMS")<<",\"wave_remaining_ms\":"<<feature_integer(state->mission,"Session.Survival.WaveRemainingMS")<<",\"chain_waves\":"<<feature_integer(state->mission,"Session.Survival.ChainWaves")<<",\"alive_enemies\":"<<feature_integer(state->mission,"Session.Survival.Enemies")<<",\"spawned\":"<<feature_integer(state->mission,"Session.Survival.Spawned")<<",\"kills\":"<<feature_integer(state->mission,"Session.Survival.Kills")<<",\"round_id\":"<<feature_integer(state->mission,"Session.Survival.Round")<<",\"playing_mask\":"<<feature_integer(state->mission,"Session.Survival.PlayingMask")<<",\"lock_mask\":"<<feature_integer(state->mission,"Session.Spectators.LockMask")<<",\"local_spectator\":"<<(own.slot<8 && state->players[own.slot].spectator)<<",\"target_slot\":"<<(spectator_target_?spectator_target_->slot:8)<<",\"spectator_render_frames\":"<<spectator_render_frames_<<",\"resources_ready\":"<<ssne::native_survival_resources_ready()<<",\"enemies\":[";
             bool comma=false;for(const auto& [id,entity]:state->entities)if(entity.kind==EntityKind::Enemy){
                 if(comma)out<<',';comma=true;const auto actor=server_?native_.local_address(id):replica_.local_address(id);
                 const bool bound=actor>=0x80000000u && actor<=ssne::guest_ram_end()-0xD0;const float health=bound?u2f(mem_read32(actor+0xCC)):0.f;
@@ -171,7 +290,34 @@ void NativeSession::update_feature_hud(PPCContext& ctx){
                 if(bound && std::isfinite(health))out<<health;else out<<"null";
                 const auto found=entity.properties.find("health");const auto* expected=found==entity.properties.end()?nullptr:std::get_if<float>(&found->second);out<<",\"snapshot_health\":";
                 if(expected && std::isfinite(*expected))out<<*expected;else out<<"null";out<<"}";
-            }out<<"]}";
+            }
+            out<<"],\"shop_power_timers\":[";
+            const auto actor=own.slot<8 && survival_enabled_ && view.round ? mem_read32(ssne::native_party_registry()+own.slot*4) : 0u;
+            for(unsigned i=0;i<3;++i){
+                if(i)out<<',';
+                const auto at=actor+0x61C+i*16;
+                const auto timer=actor>=0x80000000u && actor<=ssne::guest_ram_end()-0x790 && mem_read32(at)
+                    ? u2f(mem_read32(at+4)) : 0.f;
+                if(std::isfinite(timer))out<<timer;else out<<"null";
+            }
+            out<<"],\"shop_inventory\":[";
+            if(actor>=0x80000000u && actor<=ssne::guest_ram_end()-0x790){
+                for(unsigned i=1;i<12;++i){
+                    if(i>1)out<<',';
+                    const auto entry=actor+0x4BC+i*24;
+                    out<<'['<<mem_read32(entry+16)<<','<<mem_read32(entry+8)<<','<<mem_read32(entry+12)<<','<<mem_read32(entry+20);
+                    const auto instance=mem_read32(entry);
+                    if(instance>=0x80000000u && instance<=ssne::guest_ram_end()-0x1D4){
+                        const auto config=mem_read32(instance+0x1D0),inv=mem_read32(actor+0x5E8);
+                        if(config>=0x80000000u && config<=ssne::guest_ram_end()-60 && inv>=0x80000000u && inv<=ssne::guest_ram_end()-0xD8){
+                            const auto channel=mem_read32(config+0x38);
+                            if(channel<18)out<<','<<mem_read16(inv+channel*2)<<','<<mem_read16(inv+channel*2+0xB4);
+                        }
+                    }
+                    out<<']';
+                }
+            }
+            out<<"]}";
             out.close();if(out){std::remove("multiplayer-feature-state.json");std::rename("multiplayer-feature-state.json.pending","multiplayer-feature-state.json");}
         }
     }

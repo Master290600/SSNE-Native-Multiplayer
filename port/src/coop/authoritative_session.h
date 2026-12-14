@@ -1,5 +1,6 @@
 #pragma once
 #include "world_state.h"
+#include "survival_shop.h"
 #include "chat.h"
 #include "tactical_ping.h"
 #include "native_event_journal.h"
@@ -94,6 +95,7 @@ public:
     bool set_custom_map_package(uint64_t epoch,std::shared_ptr<const CustomMapPackage>,std::string& error);
     void clear_custom_map_package();
     void fail_custom_map_package(uint64_t epoch,const std::string& alias,const std::string& error);
+    bool purchase(const shop::Order&);
     bool send_chat(const std::string& text);
     std::vector<ChatMessage> chat_messages() const;
     bool send_ping(const TacticalPingRequest&);
@@ -115,6 +117,7 @@ public:
     // Roll back only a failed menu-side bind/queue before loading begins.
     bool cancel_lobby_game();
     std::vector<ConnectionEvent> take_events();
+    std::vector<shop::Order> take_orders();
     // Loading/result screens release character bindings and input readiness atomically.
     bool publish(WorldState world,std::string& error,bool loading=false,std::span<const WorldState> native_batches={});
     bool attach_character(PlayerId,EntityId);
@@ -171,6 +174,7 @@ public:
     void cancel_custom_map(const std::string& reason={});
     NetworkStatus status() const;
     std::shared_ptr<const WorldState> latest_world() const;
+    bool purchase(const shop::Order&);
     bool send_chat(const std::string& text);
     std::vector<ChatMessage> chat_messages() const;
     bool send_ping(const TacticalPingRequest&);

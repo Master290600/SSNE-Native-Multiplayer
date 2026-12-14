@@ -1,3 +1,4 @@
+#include "gc/hd_level_alias.h"
 #include "custom_levels_runtime.h"
 #include "ps2_content_identity.h"
 #include "ps2_multiplayer_maps.h"
@@ -77,6 +78,7 @@ void configure_custom_levels(gc::custom::Catalog next) {
       throw std::invalid_argument(
           "Invalid or duplicate prepared custom level identity");
   }
+  gc::custom::hd_level_aliases.reset(next);
   catalog = std::move(next);
   received_levels.clear();
   ++generation;
@@ -106,6 +108,7 @@ void register_downloaded_custom_level(gc::custom::Level entry) {
         v.modes == entry.modes && v.map_path == entry.map_path &&
         v.preview_path == entry.preview_path) return;
   }
+  gc::custom::hd_level_aliases.add(entry.alias, entry.base_level);
   received_levels.insert_or_assign(entry.alias, std::move(entry));
   ++generation;
 }

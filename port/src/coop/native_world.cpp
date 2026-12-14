@@ -377,6 +377,9 @@ std::vector<int64_t> pickup_owners(uint32_t pickup){
 NativeWorldSample NativeWorld::capture(uint64_t tick) const {return capture(tick,CaptureScope::World);}
 NativeWorldSample NativeWorld::capture_for_bots(uint64_t tick) const {return capture(tick,CaptureScope::Bots,false,true);}
 NativeWorldSample NativeWorld::capture_bindings() const {return capture(0,CaptureScope::Bindings);}
+NativeWorldSample NativeWorld::capture_survival_enemies(uint64_t tick) const {
+    return capture(tick,CaptureScope::SurvivalEnemies);
+}
 NativeWorldSample NativeWorld::capture_before_pose_preparation(uint64_t tick) const {return capture(tick,CaptureScope::World,true);}
 NativeWorldSample NativeWorld::capture_for_publication(uint64_t tick,bool defer_actor_poses) const {return capture(tick,CaptureScope::World,defer_actor_poses,true);}
 NativeWorldSample NativeWorld::capture(uint64_t tick,CaptureScope scope,bool defer_actor_poses,bool connected_players_only) const {
@@ -387,6 +390,7 @@ NativeWorldSample NativeWorld::capture(uint64_t tick,CaptureScope scope,bool def
     const auto presentation_rules=scope==CaptureScope::World?read_native_configuration(native_global_configuration(),"PuzzleConfig.HideWeapons"):NativeConfigurationSample{};
     for(const auto& [address,record]:state.records) {
         if(!record.registered || !readable(address,0x4C) || mem_read32(address+0x48)!=record.vtable)continue;
+        if(scope==CaptureScope::SurvivalEnemies && !record.actor)continue;
         if(scope==CaptureScope::Bots && !record.actor && !record.pickup && record.vtable!=player_vtable() && !pickup_vtable(record.vtable)){
             if(sample.mode==3 && record.vtable==0x80206C80u)sample.unmapped.push_back({address,record.vtable});
             continue;
@@ -414,6 +418,14 @@ NativeWorldSample NativeWorld::capture(uint64_t tick,CaptureScope scope,bool def
         auto xyz=position(address);if(!xyz)continue;
         EntityState entity;entity.id=record.id;entity.kind=destructible?EntityKind::Destructible:corpse || detached_rotor || piece?EntityKind::Physics:player?EntityKind::Player:pickup?EntityKind::Pickup:projectile?EntityKind::Projectile:brush?EntityKind::Door:trigger || particles?EntityKind::Mission:button?EntityKind::Switch:marker?EntityKind::Physics:EntityKind::Enemy;
         entity.definition=particles?native_particles_definition:piece?5:destructible?(model_destructible?2:1):detached_rotor?4:corpse?3:player?2:pickup?mem_read32(address+0x180):projectile?projectile_type->definition:brush || script?1:marker?(record.vtable==0x802054A0u?1:2):record.definition;
+        if(scope==CaptureScope::SurvivalEnemies){
+            if(entity.kind!=EntityKind::Enemy)continue;
+            entity.properties["position"]=*xyz;
+            const float hp=u2f(mem_read32(address+0xCC));
+            if(std::isfinite(hp))entity.properties["health"]=hp;
+            sample.entities.emplace(entity.id,std::move(entity));
+            continue;
+        }
         if((corpse || detached_rotor || piece) && !record.factory_spawn){auto& stored=state.records.at(address);stored.spawn=*xyz;stored.factory_spawn=true;}
         entity.properties["position"]=*xyz;
         if(scope==CaptureScope::Bots){

@@ -23,7 +23,7 @@
 #include <sstream>
 #include <stdexcept>
 
-namespace port::coop { namespace {
+namespace port::coop { unsigned native_root_id(uint32_t owner); namespace {
 constexpr uint32_t counts=0x8021a770,records=0x8023ac78,borrowed_set=1;
 constexpr unsigned extended_category=3;
 constexpr uint32_t prepare_address=0x800fd1c4,close_address=0x800fdcfc;
@@ -42,6 +42,7 @@ PPCFunc original_world_record=nullptr,original_campaign_unlock_count=nullptr;
 uint32_t guest_memory=0,guest_heap=0,owner_gui=0,owner=0,old_count=0,old_records=0;
 bool installed=false,active=false,merged=false,building=false;
 bool extended=false,accepting_extended=false;
+bool displayed_unlock=false;
 bool image_hooks_installed=false;
 bool table_active(){return active || merged || extended;}
 std::vector<const gc::custom::Level*> entries;
@@ -158,7 +159,7 @@ void prepare_records(PPCContext& c,uint32_t gui,uint32_t parent,bool include_ori
     if(!old_count || old_count>256 || !readable(old_records,old_count*12))throw std::runtime_error("Original map category is unavailable");
     if(use_extended){
         unsigned i=0;
-        const auto unlocked=extended_campaign_unlocked_levels();
+        const auto unlocked=ssne::campaign_unlock_override()?extended_campaign.size():extended_campaign_unlocked_levels();
         for(const auto& stage:std::span(extended_campaign).first(unlocked)){
             const auto source=base_record(stage.level);
             if(!source)throw std::runtime_error("Extended campaign map is unavailable: "+std::string(stage.level));
@@ -212,6 +213,7 @@ void open_hook(PPCContext& c){
     }
 }
 void prepare_hook(PPCContext& c){
+    displayed_unlock=ssne::campaign_unlock_override();
     // The normal multiplayer category includes the bundled maps immediately.
     // Normalize the carousel category only: custom aliases deliberately keep
     // LevelSet=0 in game rules for the existing native loader/network path.
@@ -222,6 +224,9 @@ void prepare_hook(PPCContext& c){
 }
 void close_hook(PPCContext& c){const auto parent=c.r[3];ssne_call_original(c,close_address,original_close);if(!building && parent==owner)restore_table();}
 void campaign_unlock_count_hook(PPCContext& c){
+    // The carousel passes its real list length in r3 before applying the
+    // profile cap. Keep it only here, leaving progress and rewards intact.
+    if(c.lr==carousel_unlock_caller && mode(c)<2 && !active && ssne::campaign_unlock_override())return;
     // Extended already contains only the levels unlocked on this profile.
     // Keep PAL campaign mode so the stock carousel builds medals and scores.
     // Bypass only the original campaign's positional cap on this carousel.
@@ -362,6 +367,13 @@ std::string custom_level_menu_diagnostics(){
 }
 void custom_level_menu_frame(PPCContext& c){
     if(custom_levels_generation()!=catalog_generation)custom_level_menu_catalog_changed(c);
+    // A settings change can happen while the level selector stays open.
+    if(owner_gui && owner && !building && !active && !merged && mode(c)<2 &&
+       displayed_unlock!=ssne::campaign_unlock_override() && native_root_id(owner_gui)==0x4b){
+        const auto category=word(owner+0x48);
+        if(extended || category==0 || category==2)
+            rebuild(c,false,extended?extended_category:category==2 && !ssne::campaign_unlock_override()?0:category);
+    }
     if(table_active() && last_language!=native_menu_language())refresh_labels(c);
     if(!getenv("SSNE_TEST_HIDDEN") || !getenv("SSNE_DEV_NATIVE_MENU"))return;
     static auto next=std::chrono::steady_clock::time_point{};const auto now=std::chrono::steady_clock::now();if(now<next)return;next=now+std::chrono::milliseconds(250);

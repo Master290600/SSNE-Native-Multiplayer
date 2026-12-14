@@ -8,6 +8,8 @@
 #endif
 #include <SDL_opengl.h>
 #include "presentation_gl.h"
+#include "presentation_texture.h"
+#include "vulkan_window.h"
 #include "zink_runtime.h"
 #include <imgui.h>
 #include "movie_view.h"
@@ -70,6 +72,7 @@
 #include "game_view_geometry.h"
 #include "native_menu_mouse.h"
 #include "menu_update_banner.h"
+#include "discord_presence.h"
 #include "mouse_weapon_wheel.h"
 #include "hand_grenade_hud.h"
 #include "ssne/hand_grenade_render.h"
@@ -475,6 +478,7 @@ bool update_game_texture() {
 }
 
 bool g_gpu = false;       // GPU renderer active
+std::unique_ptr<port::VulkanWindow> g_vulkan;
 // Main-loop heartbeat for the watchdog (hang diagnostics in ssne.log).
 std::atomic<uint64_t> g_heartbeat{0};
 std::atomic<const char*> g_loop_phase{"start"};
@@ -492,7 +496,7 @@ void watchdog() {
         stuck++;
         if (stuck == 5 || (stuck > 5 && stuck % 30 == 0)) {
             std::string msg = "[watchdog] main loop stuck for " + std::to_string(stuck) + " s in: " + g_loop_phase.load();
-            if (g_gpu) msg += " | renderer: " + ssne::gpu_renderer_phase();
+            if (g_gpu && !g_vulkan) msg += " | renderer: " + ssne::gpu_renderer_phase();
             log_line(msg);
         }
     }
@@ -511,18 +515,28 @@ constexpr int kAspectCount = 4;
 // Automatic: as wide as the window (3440x1440 is 2.39:1, wider than 21:9; 16:10 narrower than 16:9), from 4:3 up to
 // 32:9 (wider windows, e.g. three screens, get bars: the HUD layout and a horizontal FOV of over 140 degrees aren't
 // made for more).
+void drawable_size(SDL_Window* window, int* width, int* height) {
+    if (SDL_GetWindowFlags(window) & SDL_WINDOW_VULKAN) SDL_GetWindowSizeInPixels(window, width, height);
+    else SDL_GL_GetDrawableSize(window, width, height);
+}
+
 float aspect_factor(SDL_Window* win) {
     float f = kAspects[std::clamp(g_set.aspect, 0, kAspectCount - 1)].factor;
     if (f > 0) return f;
     int w = 0, h = 0;
-    if (win) SDL_GL_GetDrawableSize(win, &w, &h);
+    if (win) drawable_size(win, &w, &h);
     if (w <= 0 || h <= 0) return 4.0f / 3.0f;
     return std::clamp(float(w) / float(h) / (4.0f / 3.0f), 1.0f, 8.0f / 3.0f);
 }
 // Frame rate limit (F10 cycles these; the menu also offers 165 and 240): 60 = the game's own pacing.
 const int kFpsModes[] = {60, 120, 144, 0};
 std::string fps_mode_name(int v) { return v == 0 ? std::string("unlimited") : std::to_string(v); }
-bool have_game_image() { return g_gpu ? ssne::gpu_renderer_output().texture != 0 : g_tex != 0; }
+bool have_game_image() {
+    if (g_vulkan) return g_vulkan->game_image().texture != 0;
+    return g_gpu ? ssne::gpu_renderer_output().texture != 0 : g_tex != 0;
+}
+
+
 
 // ---------------------------------------------------------------- automatic internal resolution (scale = 0)
 // Starts at the scale that fits the window (the GameCube image is ~448 lines), then follows the measured GPU time:
@@ -537,11 +551,17 @@ struct AutoScale {
     bool measurable = true;
 } g_auto;
 
+int renderer_scale() {
+    if (!g_vulkan) return ssne::gpu_renderer_scale();
+    const auto image = g_vulkan->game_image();
+    return image.scale > 0 ? image.scale : std::max(1, g_auto.cur);
+}
+
 // Height of the game image in the window, in pixels (4:3, or wider in widescreen gameplay).
 double shown_height(SDL_Window* win) {
     int w = 0, h = 0;
-    SDL_GL_GetDrawableSize(win, &w, &h);
-    float wide = g_gpu ? std::max(1.f, ssne::gpu_renderer_output().wide) : 1.f;
+    drawable_size(win, &w, &h);
+    float wide = g_vulkan ? g_vulkan->game_image().wide : g_gpu ? std::max(1.f, ssne::gpu_renderer_output().wide) : 1.f;
     return std::min(double(h), double(w) / (4.0 / 3.0 * wide));
 }
 
@@ -556,8 +576,15 @@ int fit_scale(SDL_Window* win) {
     // Height of the game image in GameCube lines (~448).
     double shown_h = shown_height(win);
     int fit = std::clamp(int(shown_h / 448.0 + 0.75), 1, 6);
-    if (g_set.antialiasing == "ssaa") fit = std::min(8, fit * 2);  // supersampling: twice the needed resolution
+    if (g_set.antialiasing == "ssaa") fit = std::min(8, fit * 2);
     return fit;
+}
+
+void update_vulkan_resolution(SDL_Window* win) {
+    const bool supersample = g_set.scale <= 0 && g_set.antialiasing == "ssaa";
+    g_auto.cur = g_set.scale > 0 ? g_set.scale : fit_scale(win);
+    const int height = g_set.scale < 0 ? native_height(win) : 0;
+    g_vulkan->set_scale(g_auto.cur, height, supersample);
 }
 
 void update_auto_scale(SDL_Window* win) {
@@ -662,9 +689,10 @@ int local_hand_grenade_ammo() {
 }
 
 void draw_game_view() {
-    GLuint tex=g_tex,fill=0;
+    uint64_t tex=g_tex,fill=0;
     float factor=g_software_frame_wide;uint64_t image_sequence=g_frame_seq;
-    if(g_gpu){const auto output=ssne::gpu_renderer_output();tex=output.texture;fill=output.fill;factor=output.wide;image_sequence=output.seq;}
+    if(g_vulkan){const auto output=g_vulkan->game_image();tex=output.texture;factor=output.wide;image_sequence=output.sequence;}
+    else if(g_gpu){const auto output=ssne::gpu_renderer_output();tex=output.texture;fill=output.fill;factor=output.wide;image_sequence=output.seq;}
     const auto movie = ssne::widescreen() > 1.001f ?
         (g_gpu ? ssne::movie_presentation::displayed_gpu : ssne::movie_presentation::displayed_software) : 0u;
     const float rendered_factor = factor;
@@ -681,7 +709,7 @@ void draw_game_view() {
     const ImVec2 p0(image.x,image.y);
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
-    dl->AddCallback([](const ImDrawList*, const ImDrawCmd*) { port::gl::Disable(GL_BLEND); }, nullptr);  // the game image is opaque
+    if (!g_vulkan) dl->AddCallback([](const ImDrawList*, const ImDrawCmd*) { port::gl::Disable(GL_BLEND); }, nullptr);  // the game image is opaque
     if (!movie && fill && w < W - 1.f) {  // only the actual image, not its blurred side fill, accepts input
         float fh = W * 0.75f;
         dl->AddImage((ImTextureID)(intptr_t)fill, ImVec2(vp->Pos.x, vp->Pos.y + (H - fh) * 0.5f), ImVec2(vp->Pos.x + W, vp->Pos.y + (H + fh) * 0.5f));
@@ -712,7 +740,7 @@ void draw_game_view() {
                         }
                     }
                     port::draw_combat_hud(*dl,image,events,g_coop_local_player.load(),
-                                          g_set.damage_numbers,g_set.kill_feed,names,g_hand_grenade_hud.digits());
+                                          g_set.damage_numbers,g_set.kill_feed,names,g_hand_grenade_hud);
                 }
             }
         }
@@ -728,7 +756,7 @@ float g_ui_scale = 0;
 void update_ui_scale(SDL_Window* win) {
     int ww, wh, dw, dh;
     SDL_GetWindowSize(win, &ww, &wh);
-    SDL_GL_GetDrawableSize(win, &dw, &dh);
+    drawable_size(win, &dw, &dh);
     float s = ww > 0 ? std::clamp(std::round(float(dw) / ww * 4) / 4, 1.f, 3.f) : 1.f;
     if (s == g_ui_scale) return;
     bool rebuild = g_ui_scale != 0;
@@ -739,7 +767,10 @@ void update_ui_scale(SDL_Window* win) {
     cfg.SizePixels = std::round(13 * s);
     io.Fonts->AddFontDefault(&cfg);
     io.FontGlobalScale = 13 / cfg.SizePixels;
-    if (rebuild) { ImGui_ImplOpenGL3_DestroyFontsTexture(); ImGui_ImplOpenGL3_CreateFontsTexture(); }
+    if (rebuild) {
+        if (g_vulkan) g_vulkan->rebuild_fonts();
+        else { ImGui_ImplOpenGL3_DestroyFontsTexture(); ImGui_ImplOpenGL3_CreateFontsTexture(); }
+    }
 }
 
 // ---------------------------------------------------------------- input
@@ -1325,6 +1356,7 @@ void draw_multiplayer_chat() {
 
 
 #include "multiplayer_qol.inc"
+#include "survival_shop.inc"
 
 // Mirror only human gameplay requests. Guest world coordinates, native aim
 // corrections, menu directions and the original weapon wheel remain canonical.
@@ -1488,8 +1520,9 @@ void update_input(float dt) {
     const bool keyboard_jump_press=std::exchange(g_keyboard_jump_pressed,false);
     if(getenv("SSNE_TEST_HIDDEN") && !getenv("SSNE_TEST_DEVICE_INPUT")){std::array<ssne::PadState,4> pads{};pads[std::clamp(g_set.kbm_player-1,0,3)]=(port::menu_open() || g_chat.active())?ssne::PadState{}:scripted_pad({});route_local_pads(pads,0,false,mirrored_gameplay_controls());return;}
     apply_virtual_autopress();
+    if(survival_store::ui.open && getenv("SSNE_TEST_HIDDEN") && getenv("SSNE_TEST_DEVICE_INPUT"))(void)scripted_pad({});
     update_ports();
-    if (port::menu_open() || g_chat.active()) {
+    if (port::menu_open() || g_chat.active() || survival_store::ui.open) {
         cancel_mouse_weapon_wheel();
         cancel_keyboard_jump();ssne::mod_aim_input(false,false);g_coop_yaw=g_coop_pitch=0;  // the game gets neutral controllers while the menu is open
         g_mouse_dx = g_mouse_dy = 0;
@@ -1846,7 +1879,8 @@ void toast(const std::string& s);
 void take_screenshot(const std::string& base_dir) {
     std::vector<uint32_t> px;
     int w = 0, h = 0;
-    if (g_gpu) { if (!ssne::gpu_renderer_read_output(px, w, h)) px.clear(); }
+    if (g_vulkan) px = g_vulkan->read_game(w,h);
+    else if (g_gpu) { if (!ssne::gpu_renderer_read_output(px, w, h)) px.clear(); }
     else if (!g_pixels.empty()) { px = g_pixels; w = g_tex_w; h = g_tex_h; }
     if (px.empty() || w <= 0 || h <= 0) { toast("No game image to capture yet"); return; }
     std::time_t t = std::time(nullptr);
@@ -1944,7 +1978,8 @@ void request_state(bool save, int slot) {
 void save_thumbnail(int slot) {
     std::vector<uint32_t> px;
     int w = 0, h = 0;
-    if (g_gpu) { if (!ssne::gpu_renderer_read_output(px, w, h)) return; }
+    if (g_vulkan) px = g_vulkan->read_game(w,h);
+    else if (g_gpu) { if (!ssne::gpu_renderer_read_output(px, w, h)) return; }
     else { px = g_pixels; w = g_tex_w; h = g_tex_h; }
     if (w <= 0 || h <= 0 || px.size() < size_t(w) * h) return;
     int tw = 192, th = std::max(1, h * tw / w);
@@ -1986,7 +2021,7 @@ void handle_state_result() {
 // Menu: slot dates and thumbnails (textures reloaded when the file changes).
 void fill_state_slots(port::MenuInfo& mi) {
     std::lock_guard session_lock(g_session_mutex);
-    static GLuint tex[5] = {};
+    static uint64_t tex[5] = {};
     static std::filesystem::file_time_type stamp[5];
     mi.states_available = (!network_game() || (g_coop_host && g_coop_engine_ready.load(std::memory_order_acquire))) && g_ssne_has_game_code && have_game_image();
     mi.cheats_available = ssne::cheats_available();
@@ -2008,13 +2043,8 @@ void fill_state_slots(port::MenuInfo& mi) {
             SDL_Surface* rgba = bmp ? SDL_ConvertSurfaceFormat(bmp, SDL_PIXELFORMAT_ABGR8888, 0) : nullptr;
             if (bmp) SDL_FreeSurface(bmp);
             if (!rgba) { sl.tex = 0; continue; }
-            if (!tex[i]) port::gl::GenTextures(1, &tex[i]);
-            port::gl::BindTexture(GL_TEXTURE_2D, tex[i]);
-            port::gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            port::gl::TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            port::gl::PixelStorei(GL_UNPACK_ROW_LENGTH, rgba->pitch / 4);
-            port::gl::TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, rgba->w, rgba->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba->pixels);
-            port::gl::PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            port::release_texture(tex[i]);
+            tex[i] = port::upload_texture_rgba(rgba->w,rgba->h,rgba->pixels,rgba->pitch);
             sl.w = rgba->w; sl.h = rgba->h;
             SDL_FreeSurface(rgba);
             stamp[i] = t;
@@ -2140,7 +2170,7 @@ void draw_overlay(const std::string& data_dir, float dt) {
         ImGui::End();
     }
     int sh_done = 0, sh_total = 0;  // issue #18: the first start's lower frame rate explained while shaders compile
-    if (g_gpu && g_set.shader_notice && have_game_image() && ssne::gpu_renderer_shader_progress(sh_done, sh_total)) {
+    if (g_gpu && !g_vulkan && g_set.shader_notice && have_game_image() && ssne::gpu_renderer_shader_progress(sh_done, sh_total)) {
         const ImGuiViewport* vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x - 12, vp->Pos.y + vp->Size.y - 12), ImGuiCond_Always, ImVec2(1, 1));
         ImGui::SetNextWindowBgAlpha(0.6f);
@@ -2181,7 +2211,11 @@ void draw_overlay(const std::string& data_dir, float dt) {
                         g_audio_dev ? (g_muted ? "muted" : "on") : "no device", g_volume.load(), au.active_voices,
                         ssne::audio_buffered() * 1000 / std::max(1u, ssne::audio_rate()), (unsigned long long)au.underruns);
         }
-        if (g_gpu) {
+        if (g_vulkan) {
+            const auto image = g_vulkan->game_image();
+            ImGui::Text("Renderer: Vulkan %dx (%dx%d, F6/F7 to change) | %s",
+                        renderer_scale(), image.width, image.height, g_vulkan->gpu_name().c_str());
+        } else if (g_gpu) {
             auto gs = ssne::gpu_renderer_stats();
             auto o = ssne::gpu_renderer_output();
             ImGui::Text("Renderer: GPU %dx (%dx%d, F6/F7 to change) | %s | %.1f ms/frame, %llu draws, %llu shaders",
@@ -2216,6 +2250,13 @@ void apply_split(SDL_Window* win) {
     ssne::set_split_two(mode);
 }
 
+void apply_antialiasing() {
+    const auto& aa = g_set.antialiasing;
+    const unsigned samples = aa == "msaa2" ? 2 : aa == "msaa4" ? 4 : aa == "msaa8" ? 8 : 1;
+    if (g_vulkan) g_vulkan->set_antialiasing(samples, aa == "fxaa");
+    else ssne::gpu_renderer_set_antialiasing(int(samples), aa == "fxaa", aa != "off");
+}
+
 void apply_settings(SDL_Window* win) {
     ssne::gx_set_hd_textures(g_hd_pack_available && g_set.hd_textures);
     if(getenv("SSNE_TEST_HIDDEN")){g_set.fullscreen=false;g_set.display=-1;}
@@ -2238,12 +2279,9 @@ void apply_settings(SDL_Window* win) {
     update_ports();
     ssne::set_hud_edges(g_set.hud_edges);
     ssne::gpu_renderer_set_side_fill(g_set.side_fill);
-    {
-        const std::string& aa = g_set.antialiasing;
-        int msaa = aa == "msaa2" ? 2 : aa == "msaa4" ? 4 : aa == "msaa8" ? 8 : 1;
-        ssne::gpu_renderer_set_antialiasing(msaa, aa == "fxaa", aa != "off");
-    }
-    ssne::gpu_renderer_set_anisotropy(g_set.anisotropy);
+    apply_antialiasing();
+    if (g_vulkan) g_vulkan->set_anisotropy(g_set.anisotropy);
+    else ssne::gpu_renderer_set_anisotropy(g_set.anisotropy);
     ssne::set_frame_limit(g_set.fps_limit);
     ssne::set_fov(float(g_set.fov));
     ssne::set_wide_angle_comfort(unsigned(g_set.wide_angle_comfort));
@@ -2253,7 +2291,7 @@ void apply_settings(SDL_Window* win) {
     ssne::audio_set_hq(g_set.audio_hq);
     ssne::audio_set_mix(g_set.music_volume, g_set.sfx_volume);
     if (win) {
-        SDL_GL_SetSwapInterval(g_set.vsync ? 1 : 0);
+        if (!g_vulkan) SDL_GL_SetSwapInterval(g_set.vsync ? 1 : 0);
         bool fs = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN_DESKTOP;
         // Monitor choice: fullscreen goes to the display the window is on, so move the window there first.
         static int applied_display = -2;
@@ -2265,7 +2303,9 @@ void apply_settings(SDL_Window* win) {
             SDL_SetWindowPosition(win, int(SDL_WINDOWPOS_CENTERED_DISPLAY(want)), int(SDL_WINDOWPOS_CENTERED_DISPLAY(want)));
         }
         if (fs != g_set.fullscreen) SDL_SetWindowFullscreen(win, g_set.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-        if (g_gpu && g_set.scale > 0 && (ssne::gpu_renderer_native() || ssne::gpu_renderer_scale() != g_set.scale))
+        if (g_vulkan) {
+            update_vulkan_resolution(win);
+        } else if (g_gpu && g_set.scale > 0 && (ssne::gpu_renderer_native() || ssne::gpu_renderer_scale() != g_set.scale))
             ssne::gpu_renderer_set_scale(g_set.scale);
     }
 }
@@ -2419,6 +2459,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-memcard") memcard = "-";
         else if (a == "--renderer" && i + 1 < argc) {
             runtime_renderer = argv[++i];
+            if (runtime_renderer == "vulkan") runtime_renderer = "zink";
             renderer_override = true;
         }
         else if (a == "--aspect" && i + 1 < argc) {
@@ -2628,11 +2669,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
-    auto vulkan_failure = [&](const std::string& cause) {
-        auto message = "Vulkan renderer error: " + cause;
+    auto zink_failure = [&](const std::string& cause) {
+        auto message = "Mesa Zink error: " + cause;
         log_line("[gpu] " + message);
         if (!getenv("SSNE_TEST_HIDDEN"))
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Serious Sam - Vulkan", message.c_str(), nullptr);
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Serious Sam - Mesa Zink", message.c_str(), nullptr);
         return 1;
     };
     if(!getenv("SSNE_TEST_HIDDEN"))attach_virtual_pads();  // development (SSNE_VIRTUAL_PADS)
@@ -2642,12 +2683,57 @@ int main(int argc, char** argv) {
     initial_window_geometry(wx, wy, ww, wh);
     const bool hidden_test = getenv("SSNE_TEST_HIDDEN") != nullptr;
     if (hidden_test) { g_set.fullscreen = false; g_set.win_max = false; }
-    bool vulkan = runtime_renderer == "vulkan";
+    bool using_zink = runtime_renderer == "zink";
+    bool using_native_vulkan = runtime_renderer == "vulkan-native";
     SDL_Window* win = nullptr;
     SDL_GLContext gl = nullptr;
     bool core = false;
     auto start_graphics = [&]() -> std::string {
-        if (vulkan) {
+        if (using_native_vulkan) {
+#ifdef SSNE_NATIVE_VULKAN
+            try {
+                win = SDL_CreateWindow("Serious Sam: Next Encounter Native", wx, wy, ww, wh,
+                    SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
+                    (hidden_test ? SDL_WINDOW_HIDDEN : 0) | (g_set.win_max ? SDL_WINDOW_MAXIMIZED : 0));
+                if (!win) return SDL_GetError();
+                IMGUI_CHECKVERSION();
+                ImGui::CreateContext();
+                ImGui::GetIO().IniFilename = nullptr;
+                ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+                ImGui::StyleColorsDark();
+                update_ui_scale(win);
+                if (!ImGui_ImplSDL2_InitForVulkan(win)) return "The SDL Vulkan interface could not initialize.";
+                auto game_dir = install_root;
+                if (game_dir.filename().empty()) game_dir = game_dir.parent_path();
+                if (game_dir.filename() == "Multiplayer") game_dir = game_dir.parent_path();
+                const auto compiler = game_dir / "VulkanNative" / "glslang.exe";
+                g_vulkan = std::make_unique<port::VulkanWindow>(win, compiler,
+                    std::filesystem::u8path(base_dir) / "shadercache" / "native-vulkan",
+                    getenv("SSNE_VULKAN_VALIDATION") != nullptr, g_set.vsync);
+                port::texture_backend = {g_vulkan.get(),
+                    [](void* backend, int w, int h, const void* rgba) {
+                        return static_cast<port::VulkanWindow*>(backend)->upload_texture(w,h,rgba);
+                    },
+                    [](void* backend, uint64_t texture) { static_cast<port::VulkanWindow*>(backend)->release_texture(texture); }};
+                update_vulkan_resolution(win);
+                g_vulkan->set_anisotropy(g_set.anisotropy);
+                apply_antialiasing();
+                g_gpu = true;
+                ssne::gx_use_gpu(true);
+                // Only opt into asynchronous world correction on native Vulkan.
+                const char* async_wide=std::getenv("SSNE_GX_ASYNC_WIDE");
+                ssne::gx_set_async_wide_angle(!async_wide || std::strcmp(async_wide,"0")!=0);
+                log_line("[gpu] Native Vulkan active on " + g_vulkan->gpu_name() + " (GX/Vulkan, SDL Vulkan window)");
+                log_line("[gpu] Native Vulkan anisotropic filtering: " + std::to_string(g_vulkan->anisotropy()) + "x");
+                return {};
+            } catch (const std::exception& error) {
+                return error.what();
+            }
+#else
+            return "This Windows build does not include the native Vulkan backend.";
+#endif
+        }
+        if (using_zink) {
             auto game_dir = install_root;
             if (game_dir.filename().empty()) game_dir = game_dir.parent_path();
             const auto runtime = (game_dir.filename() == "Multiplayer" ? game_dir.parent_path() : game_dir) / "Vulkan";
@@ -2663,7 +2749,7 @@ int main(int argc, char** argv) {
         if (!win) return SDL_GetError();
         gl = SDL_GL_CreateContext(win);
         core = gl != nullptr;
-        if (!core && !vulkan) {
+        if (!core && !using_zink) {
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, 0);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
             gl = SDL_GL_CreateContext(win);
@@ -2672,7 +2758,7 @@ int main(int argc, char** argv) {
         if (!port::gl::use_current_context()) return "The OpenGL dispatch table is incomplete.";
         const char* renderer_name = reinterpret_cast<const char*>(port::gl::GetString(GL_RENDERER));
         const std::string renderer = renderer_name ? renderer_name : "unknown";
-        if (vulkan) {
+        if (using_zink) {
             if (renderer.find("zink") == std::string::npos)
                 return "Expected Mesa Zink, but the active driver is " + renderer + ".";
             log_line("[gpu] Vulkan via Mesa Zink: " + renderer);
@@ -2690,7 +2776,7 @@ int main(int argc, char** argv) {
         if (core && runtime_renderer != "software") {
             std::string err;
             {
-                std::string dir = base_dir + (vulkan ? "shadercache/vulkan" : "shadercache");
+                std::string dir = base_dir + (using_zink ? "shadercache/vulkan" : "shadercache");
                 std::error_code ec;
                 std::filesystem::create_directories(std::filesystem::u8path(dir), ec);
                 if (!ec) ssne::gpu_renderer_set_shader_cache(dir);
@@ -2705,7 +2791,7 @@ int main(int argc, char** argv) {
                          (g_set.scale < 0 ? "native (" + std::to_string(native_height(win)) + " lines)"
                                           : std::to_string(start_scale) + "x" + (g_set.scale ? "" : " (automatic)")));
             } else {
-                if (vulkan) return err;
+                if (using_zink) return err;
                 log_line("[gpu] GPU renderer unavailable (" + err + "); using the software renderer");
             }
         }
@@ -2715,16 +2801,23 @@ int main(int argc, char** argv) {
     for (;;) {
         const std::string error = start_graphics();
         if (error.empty()) break;
-        if (!vulkan || renderer_override) {
-            if (vulkan) return vulkan_failure(error);
+        if ((!using_native_vulkan && !using_zink) || (using_zink && renderer_override)) {
+            if (using_zink) return zink_failure(error);
             log_line("[gpu] Renderer startup failed: " + error);
             return 1;
         }
-        log_line("[gpu] Vulkan renderer error: " + error + " Falling back to OpenGL.");
-        runtime_renderer = g_set.renderer = "gpu";
-        save_now();
-        vulkan = false;
+        const bool restore_zink_gl = using_zink;
+        log_line(std::string("[gpu] ") + (using_native_vulkan ? "Native Vulkan startup failed: " : "Mesa Zink error: ") +
+                 error + " Falling back to OpenGL.");
+        runtime_renderer = "gpu";
+        if (!renderer_override) {
+            g_set.renderer = "gpu";
+            save_now();
+        }
+        using_zink = using_native_vulkan = false;
         graphics_recovered = true;
+        port::texture_backend = {};
+        g_vulkan.reset();
         if (ImGui::GetCurrentContext()) {
             if (ImGui::GetIO().BackendRendererUserData) ImGui_ImplOpenGL3_Shutdown();
             if (ImGui::GetIO().BackendPlatformUserData) ImGui_ImplSDL2_Shutdown();
@@ -2734,10 +2827,10 @@ int main(int argc, char** argv) {
         if (gl) { SDL_GL_DeleteContext(gl); gl = nullptr; }
         if (win) { SDL_DestroyWindow(win); win = nullptr; }
         std::string restore_error;
-        if (!zink.restore_system_gl(restore_error)) return vulkan_failure(restore_error);
+        if (restore_zink_gl && !zink.restore_system_gl(restore_error)) return zink_failure(restore_error);
     }
     g_chat_window = win;
-    if (graphics_recovered) toast("Vulkan unavailable. Switched to OpenGL. See F1 for details.");
+    if (graphics_recovered) toast("Selected renderer unavailable. Switched to OpenGL. See F1 for details.");
     ssne::gpu_renderer_set_player_views(network_game());
     if(hidden_test)log_line("[input] hidden test: real keyboard/mouse/controller sampling and mouse capture disabled");
     ssne::gx_set_threaded(g_set.gx_thread);
@@ -2792,7 +2885,8 @@ int main(int argc, char** argv) {
         if(perf_scene_fixture_enabled() && !g_coop_host && !g_coop_client){d.local_ready=ssne::player_control_active() && mem_read32(ssne::game_address(0x802DB0E0))==4;d.ready_players=d.local_ready?1:0;}
         const auto gpu=ssne::gpu_renderer_stats();const auto output=ssne::gpu_renderer_output();
         d.gpu_ms=g_auto.gpu_ms;d.gpu_timer_valid=g_auto.gpu_ms>0;d.gpu_cpu_ms=gpu.frame_ms;d.pending=0;d.dropped=ssne::gpu_dropped_frames();d.draws=gpu.draws;d.copies=gpu.tex_copies;d.uploads=gpu.uploads;d.shader_programs=gpu.programs;
-        d.width=output.w;d.height=output.h;d.scale=ssne::gpu_renderer_scale();d.limit=g_set.fps_limit;d.fov=g_set.fov;d.vsync=g_set.vsync;d.paused=ssne::paused();d.presentation_busy=ssne::local_information_open() || ssne::local_pause_menu_open() || ssne::native_movie_presenting() || ssne::native_cutscene_presenting() || ssne::native_results_presenting() || port::menu_open();d.focused=(SDL_GetWindowFlags(win)&SDL_WINDOW_INPUT_FOCUS)!=0;d.minimized=(SDL_GetWindowFlags(win)&SDL_WINDOW_MINIMIZED)!=0;d.background=background;
+        const auto vk_image=g_vulkan?g_vulkan->game_image():port::VulkanGameImage{};
+        d.width=g_vulkan?vk_image.width:output.w;d.height=g_vulkan?vk_image.height:output.h;d.scale=renderer_scale();d.limit=g_set.fps_limit;d.fov=g_set.fov;d.vsync=g_set.vsync;d.paused=ssne::paused();d.presentation_busy=ssne::local_information_open() || ssne::local_pause_menu_open() || ssne::native_movie_presenting() || ssne::native_cutscene_presenting() || ssne::native_results_presenting() || port::menu_open();d.focused=(SDL_GetWindowFlags(win)&SDL_WINDOW_INPUT_FOCUS)!=0;d.minimized=(SDL_GetWindowFlags(win)&SDL_WINDOW_MINIMIZED)!=0;d.background=background;
         g_performance.sample(d);
     };
 
@@ -2801,10 +2895,18 @@ int main(int argc, char** argv) {
     uint32_t last = SDL_GetTicks();
     bool crosshair_reload=false;
     double swap_ms = 100;  // how long the last SwapWindow blocked (vsync); ~0 when it doesn't wait
+#ifdef _WIN32
+    const bool allow_discord = !getenv("SSNE_TEST_HIDDEN") && !g_test_bot && !headless;
+    port::discord::Presence discord(port::discord::application_id);
+#endif
     while (!quit) {
+#ifdef _WIN32
+        discord.enable(allow_discord && g_set.discord_presence);
+#endif
         flush_native_invitation_clipboard();
         sync_chat_session();
         sync_multiplayer_qol();
+        survival_store::sync();
         sync_hand_grenade_audio();
         g_hand_grenade_sfx_volume.store(g_set.sfx_volume,std::memory_order_relaxed);
         sync_native_mouse_mode();
@@ -2821,6 +2923,7 @@ int main(int argc, char** argv) {
                 if (slot >= 0) g_last_pad = g_pads[slot];
             }
             ImGui_ImplSDL2_ProcessEvent(&e);
+            if(survival_store::event(e))continue;
             if(handle_mouse_weapon_wheel_event(e))continue;
             if(handle_hand_grenade_event(e))continue;
             if(handle_multiplayer_qol_event(e))continue;
@@ -2885,7 +2988,7 @@ int main(int argc, char** argv) {
                     } else request_state(true, g_set.state_slot);
                 }
                 if (sc == SDL_SCANCODE_F9 && !e.key.repeat && !(e.key.keysym.mod & KMOD_SHIFT)) request_state(false, g_set.state_slot);
-                if (g_gpu && sc == SDL_SCANCODE_F9 && (e.key.keysym.mod & KMOD_SHIFT)) {
+                if (g_gpu && !g_vulkan && sc == SDL_SCANCODE_F9 && (e.key.keysym.mod & KMOD_SHIFT)) {
                     std::string dir = base_dir + "debug";
                     std::error_code ec;
                     std::filesystem::create_directories(std::filesystem::u8path(dir), ec);
@@ -2893,8 +2996,8 @@ int main(int argc, char** argv) {
                     log_line("[gpu] F9: capturing the next frame to " + dir);
                 }
                 // F6/F7 step from the resolution in use (leaving automatic resolution if it was on).
-                if (g_gpu && sc == SDL_SCANCODE_F6) { g_set.scale = std::max(1, ssne::gpu_renderer_scale() - 1); changed = true; }
-                if (g_gpu && sc == SDL_SCANCODE_F7) { g_set.scale = std::min(8, ssne::gpu_renderer_scale() + 1); changed = true; }
+                if (g_gpu && sc == SDL_SCANCODE_F6) { g_set.scale = std::max(1, renderer_scale() - 1); changed = true; }
+                if (g_gpu && sc == SDL_SCANCODE_F7) { g_set.scale = std::min(8, renderer_scale() + 1); changed = true; }
                 if (sc == SDL_SCANCODE_F4) {
                     if (e.key.keysym.mod & KMOD_SHIFT) g_set.volume = std::min(200, g_set.volume + 10);
                     else g_set.volume = std::max(0, g_set.volume - 10);
@@ -3013,7 +3116,32 @@ int main(int argc, char** argv) {
         update_prompts();
         g_heartbeat++;
         bool new_frame = false;
-        if (g_gpu) {
+        if (g_vulkan) {
+            g_loop_phase = "running native Vulkan GX frames";
+            try {
+                if (g_set.scale <= 0) update_vulkan_resolution(win);
+                ssne::perf::Scope submit("gpu_submit");
+                new_frame = g_vulkan->run_gx(network_game(), ssne::fov());
+                if (!new_frame && swap_ms < 2.0) {
+                    const bool ready=ssne::gpu_renderer_wait(5);
+                    static const bool immediate=[] {
+                        const char* v=std::getenv("SSNE_VK_WAKE");
+                        return !v || std::strcmp(v,"0")!=0;
+                    }();
+                    // Consume the newly available frame before building UI.
+                    if(ready && immediate)new_frame=g_vulkan->run_gx(network_game(),ssne::fov());
+                }
+                if (new_frame && g_presented_game_frames == 0) {
+                    const auto image = g_vulkan->game_image();
+                    log_line("[gpu] Native Vulkan GX display copy " + std::to_string(image.width) + "x" + std::to_string(image.height));
+                }
+            } catch (const std::exception& error) {
+                log_line("[gpu] Native Vulkan stopped: " + std::string(error.what()));
+                if (!renderer_override) g_set.renderer = "gpu";
+                exit_status = 1;
+                break;
+            }
+        } else if (g_gpu) {
             g_loop_phase = "running GPU frames";
             {ssne::perf::Scope submit("gpu_submit");new_frame = ssne::gpu_renderer_run(2);}
             if (!new_frame && swap_ms < 2.0) {
@@ -3046,7 +3174,8 @@ int main(int argc, char** argv) {
         g_loop_phase = "UI";
         update_ui_scale(win);
         port::update_crosshair_renderer(g_set,std::exchange(crosshair_reload,false));
-        ImGui_ImplOpenGL3_NewFrame();
+        if (g_vulkan) g_vulkan->new_frame();
+        else ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         flush_crosshair_test_imgui();
         ImGui::NewFrame();
@@ -3055,8 +3184,9 @@ int main(int argc, char** argv) {
             g_menu_update.draw(*ImGui::GetForegroundDrawList(), g_pointer_image,
                 g_set.game_language>=0 ? unsigned(g_set.game_language) : port::native_crosshair_language(),
                 menu_update_visible_in_current_menu());
-        draw_multiplayer_chat();
         draw_multiplayer_qol();
+        survival_store::draw();
+        draw_multiplayer_chat();
         port::menu_ui::set_language(g_set.game_language>=0?unsigned(g_set.game_language):port::native_crosshair_language());
         if (ssne::take_native_results_save_failure())
             toast(port::menu_ui::text("Progress could not be saved to the memory card. The session will continue."));
@@ -3072,8 +3202,16 @@ int main(int argc, char** argv) {
             }
             mi.network=network_game();mi.network_host=g_coop_host;mi.bot_controls=g_coop_host?draw_bot_controls:nullptr;
             mi.gpu_active = g_gpu;
-            mi.vulkan_active = vulkan && g_gpu;
-            if (g_gpu) {
+            mi.zink_active = using_zink && g_gpu;
+            mi.native_vulkan_active = bool(g_vulkan);
+            if (g_vulkan) {
+                const auto image = g_vulkan->game_image();
+                mi.renderer_info = "Native Vulkan / " + g_vulkan->gpu_name();
+                mi.out_w = image.width; mi.out_h = image.height;
+                mi.current_scale = renderer_scale();
+                mi.aniso_active = g_vulkan->anisotropy();
+                mi.msaa_active = int(g_vulkan->msaa());
+            } else if (g_gpu) {
                 mi.renderer_info = ssne::gpu_renderer_info();
                 auto o = ssne::gpu_renderer_output();
                 mi.out_w = o.w; mi.out_h = o.h;
@@ -3139,8 +3277,8 @@ int main(int argc, char** argv) {
         // Present a new game image, the menus / log / messages, and every vblank in display sync (the game ticks with
         // it); otherwise only every 100 ms (the info bar), so that frame rate tools see the game's real rate.
         static uint32_t last_present = 0;
-        bool present = new_frame || port::menu_open() || g_chat.active() || ssne::paused() || g_show_overlay || SDL_GetTicks() < g_toast_until ||
-                       !have_game_image() || ssne::vi_host_sync() || (g_set.sync_display && g_set.vsync && g_set.fps_limit == 60) ||
+        bool present = new_frame || survival_store::ui.open || port::menu_open() || g_chat.active() || ssne::paused() || g_show_overlay || SDL_GetTicks() < g_toast_until ||
+                       !have_game_image() || (hidden_test && g_test_ui_shot) || ssne::vi_host_sync() || (g_set.sync_display && g_set.vsync && g_set.fps_limit == 60) ||
                        SDL_GetTicks() - last_present >= 100;
         if (!present) {
             swap_ms = 0;  // nothing waited: the next pass waits for a game frame instead
@@ -3149,38 +3287,59 @@ int main(int argc, char** argv) {
         }
         last_present = SDL_GetTicks();
         int w, h;
-        SDL_GL_GetDrawableSize(win, &w, &h);
-        port::gl::Viewport(0, 0, w, h);
-        port::gl::ClearColor(0, 0, 0, 1);
-        port::gl::Clear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        if(hidden_test && g_test_ui_shot){
-            g_test_ui_shot=false;static unsigned sequence=0;
-            if(const auto folder=getenv("SSNE_TEST_SCREENSHOT_DIR")){
-                std::vector<uint32_t> pixels(size_t(w)*h),flipped(pixels.size());
-                port::gl::ReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
-                for(int y=0;y<h;++y)std::copy_n(pixels.data()+size_t(h-1-y)*w,w,flipped.data()+size_t(y)*w);
-                port::write_png(std::string(folder)+"/ui-"+std::to_string(++sequence)+".png",flipped.data(),w,h);
+        drawable_size(win, &w, &h);
+        const char* dev_shot = getenv("SSNE_SCREENSHOT");
+        static const uint32_t dev_shot_at = SDL_GetTicks() +
+            (getenv("SSNE_SCREENSHOT_MS") ? uint32_t(atoi(getenv("SSNE_SCREENSHOT_MS"))) : 3000);
+        const bool test_shot = hidden_test && g_test_ui_shot;
+        const bool dev_capture = dev_shot && SDL_GetTicks() >= dev_shot_at;
+        const bool capture = test_shot || dev_capture;
+        std::vector<uint32_t> pixels;
+        if (g_vulkan) {
+            try {
+                g_vulkan->present(win, ImGui::GetDrawData(), g_set.vsync, capture);
+                if (capture) pixels = g_vulkan->captured_pixels(w,h);
+            } catch (const std::exception& error) {
+                log_line("[gpu] Native Vulkan presentation stopped: " + std::string(error.what()));
+                if (!renderer_override) g_set.renderer = "gpu";
+                exit_status = 1;
+                break;
+            }
+        } else {
+            port::gl::Viewport(0, 0, w, h);
+            port::gl::ClearColor(0, 0, 0, 1);
+            port::gl::Clear(GL_COLOR_BUFFER_BIT);
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+            if (capture && w > 0 && h > 0) {
+                pixels.resize(size_t(w)*h);
+                std::vector<uint32_t> flipped(pixels.size());
+                port::gl::ReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,flipped.data());
+                for(int y=0;y<h;++y)std::copy_n(flipped.data()+size_t(h-1-y)*w,w,pixels.data()+size_t(y)*w);
+            }
+        }
+        if (test_shot && !pixels.empty()) {
+            g_test_ui_shot = false;
+            static unsigned sequence=0;
+            if (const auto folder=getenv("SSNE_TEST_SCREENSHOT_DIR")) {
+                port::write_png(std::string(folder)+"/ui-"+std::to_string(++sequence)+".png",pixels.data(),w,h);
                 const auto output=ssne::gpu_renderer_output();
+                const auto native=g_vulkan?g_vulkan->game_image():port::VulkanGameImage{};
                 std::ofstream metadata(std::string(folder)+"/ui-"+std::to_string(sequence)+".json");
-                metadata<<"{\"output\":["<<output.w<<','<<output.h<<"],\"wide\":"<<output.wide<<",\"scale\":"<<ssne::gpu_renderer_scale()<<",\"display_copies\":"<<ssne::gx_render_stats().display_copies<<"}";
+                metadata<<"{\"output\":["<<(g_vulkan?native.width:output.w)<<','<<(g_vulkan?native.height:output.h)
+                        <<"],\"wide\":"<<(g_vulkan?native.wide:output.wide)<<",\"scale\":"<<renderer_scale()
+                        <<",\"display_copies\":"<<ssne::gx_render_stats().display_copies<<"}";
                 const auto mod=ssne::mod_state();log_line("[mod-menu-test] active="+std::to_string(mod.active)+" god="+std::to_string(mod.options.god)+" ammo="+std::to_string(mod.options.ammo)+" rapid="+std::to_string(mod.options.rapid_fire));
             }
         }
-        if (const char* shot = getenv("SSNE_SCREENSHOT")) {  // development: save the window after ~3 s and exit
-            static uint32_t at=SDL_GetTicks()+(getenv("SSNE_SCREENSHOT_MS")?uint32_t(atoi(getenv("SSNE_SCREENSHOT_MS"))):3000);
-            if (SDL_GetTicks() >= at) {
-                std::vector<uint8_t> px(size_t(w) * h * 4);
-                port::gl::ReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-                SDL_Surface* sf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ABGR8888);
-                for (int y = 0; y < h; y++) memcpy((uint8_t*)sf->pixels + size_t(y) * sf->pitch, &px[size_t(h - 1 - y) * w * 4], size_t(w) * 4);
-                SDL_SaveBMP(sf, shot);
-                SDL_FreeSurface(sf);
-                quit = true;
+        if (dev_capture) {
+            if (!pixels.empty()) {
+                SDL_Surface* sf = SDL_CreateRGBSurfaceWithFormatFrom(pixels.data(),w,h,32,w*4,SDL_PIXELFORMAT_ABGR8888);
+                if (sf) { SDL_SaveBMP(sf, dev_shot); SDL_FreeSurface(sf); }
             }
+            quit = true;
         }
         g_loop_phase = "present (SwapWindow)";
-        if (new_frame && g_gpu) {
+        if (new_frame && g_gpu && !g_vulkan) {
             using Clock=std::chrono::steady_clock;
             static port::VehiclePresentClock driving_present;
             const auto stamp=(!g_set.vsync && !background)?ssne::gpu_presented_vehicle_draw():0u;
@@ -3196,14 +3355,14 @@ int main(int argc, char** argv) {
             } else driving_present.wait_us(0,0);
         }
         auto swap_t0 = std::chrono::steady_clock::now();
-        if (vulkan) {
+        if (using_zink) {
             std::string error;
             if (!zink.present(error)) {
                 if (!renderer_override) { g_set.renderer = "gpu"; save_now(); }
-                exit_status = vulkan_failure(error + " OpenGL is available on the next start.");
+                exit_status = zink_failure(error + " OpenGL is available on the next start.");
                 break;
             }
-        } else {
+        } else if (!g_vulkan) {
             SDL_GL_SwapWindow(win);
         }
         auto swap_t1 = std::chrono::steady_clock::now();
@@ -3223,7 +3382,7 @@ int main(int argc, char** argv) {
             static int good = 0, bad = 0;
             double period = std::chrono::duration<double, std::milli>(swap_t1 - last_swap).count();
             last_swap = swap_t1;
-            bool eligible = !network_game() && g_set.sync_display && g_set.vsync && g_set.fps_limit == 60;
+            bool eligible = !g_vulkan && !network_game() && g_set.sync_display && g_set.vsync && g_set.fps_limit == 60;
             bool regular = period > 15.4 && period < 17.9 && swap_ms > 0.3;
             if (!ssne::paused()) {  // the settings menu pauses the game: keep the current state meanwhile
                 if (eligible && regular) { good++; bad = 0; } else { bad++; good = 0; }
@@ -3238,6 +3397,9 @@ int main(int argc, char** argv) {
         }
         g_loop_phase = "events";
     }
+#ifdef _WIN32
+    discord.enable(false);
+#endif
     // Exit. Give the display back first (leave fullscreen, destroy the GL context and window) so nothing of the
     // game stays on screen even if a later step stalls, save, and end the process from a watchdog if shutting the
     // game threads down takes too long.
@@ -3251,11 +3413,18 @@ int main(int argc, char** argv) {
     SDL_SetWindowFullscreen(win, 0);
     SDL_HideWindow(win);
     port::shutdown_crosshair_renderer();
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplSDL2_Shutdown();
-    SDL_GL_MakeCurrent(win, nullptr);
+    survival_store::clear();
+    port::hud_icons::clear();
     g_hand_grenade_hud.clear();
-    SDL_GL_DeleteContext(gl);
+    if (g_vulkan) {
+        port::texture_backend = {};
+        g_vulkan.reset();
+    } else {
+        ImGui_ImplOpenGL3_Shutdown();
+        SDL_GL_MakeCurrent(win, nullptr);
+        SDL_GL_DeleteContext(gl);
+    }
+    ImGui_ImplSDL2_Shutdown();
     SDL_DestroyWindow(win);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     stop_network();

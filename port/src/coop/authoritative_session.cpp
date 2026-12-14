@@ -211,6 +211,14 @@ struct AuthoritativeServer::Impl {
     mutable std::recursive_mutex mutex;
     SessionAuthority authority;NetworkStatus state;ChatLog chat;
     TacticalPingLog tactical_pings;
+    std::array<shop::Order,max_players> orders{};
+    bool queue_order(shop::Order order){
+        if(!published || order.item>=std::size(shop::items) || !order.serial)return false;
+        const auto v=shop::view(*published,order.player);
+        if(!v.round || v.epoch!=order.epoch || v.round!=order.round || order.serial!=v.serial+1)return false;
+        orders[order.player.slot]=order;
+        return true;
+    }
     std::array<PlayerLatency,max_players> latencies{};
     std::shared_ptr<const WorldState> local_ping_view;
     std::shared_ptr<const WorldState> body=std::make_shared<WorldState>(),published;
@@ -399,6 +407,12 @@ struct AuthoritativeServer::Impl {
         case wire::Message::CustomMapCancel: {
             const auto token=r.u64(),epoch=r.u64();if(!r.done() || !token)return false;
             if(token==peer.map_transfer.token && epoch==peer.map_transfer.request.epoch)peer.map_transfer={};return true;
+        }
+        case wire::Message::SurvivalPurchase: {
+            shop::Order order{peer.id,r.u64(),r.u32(),r.u32(),r.u32()};
+            if(!r.done())return false;
+            queue_order(order);
+            return true;
         }
         case wire::Message::TacticalPing: {
             const auto request=read_ping_request(r);if(!r.done())return false;
@@ -1063,6 +1077,17 @@ uint8_t AuthoritativeServer::voluntary_spectator_mask()const{auto& p=*impl_;std:
 CommandResult AuthoritativeServer::host_skip(uint64_t sequence,uint64_t scene){auto& p=*impl_;std::lock_guard lock(p.mutex);auto result=p.authority.request_skip(p.state.player,sequence,scene);if(result==CommandResult::Applied)p.rebuild();return result;}
 void AuthoritativeServer::submit_host_input(ControlInput input){input.hand_grenade=false;if(!control_valid(input))return;auto& p=*impl_;std::lock_guard lock(p.mutex);if(!p.state.connected)return;auto& state=p.controls[p.state.player.slot];merge_input(state.input,input);++state.sequence;state.received=milliseconds();}
 void AuthoritativeServer::disconnect(PlayerId id){auto& p=*impl_;std::lock_guard lock(p.mutex);if(id==p.state.player)return;if(p.authority.leave(id)){p.controls[id.slot]={};++p.publication_serial;p.rebuild();}}
+bool AuthoritativeServer::purchase(const shop::Order& request){
+    auto& p=*impl_;std::lock_guard lock(p.mutex);
+    auto order=request;order.player=p.state.player;
+    return p.state.connected && !p.stopping && p.queue_order(order);
+}
+std::vector<shop::Order> AuthoritativeServer::take_orders(){
+    std::lock_guard lock(impl_->mutex);
+    std::vector<shop::Order> out;
+    for(auto& order:impl_->orders)if(order.serial){out.push_back(order);order={};}
+    return out;
+}
 bool AuthoritativeServer::send_chat(const std::string& text){
     auto& p=*impl_;std::lock_guard lock(p.mutex);const auto* sender=p.authority.participant(p.state.player);
     return p.state.connected && !p.stopping && sender && p.chat.send(*sender,text,milliseconds());
@@ -1493,6 +1518,17 @@ void AuthoritativeClient::set_spectator(bool value){std::lock_guard lock(impl_->
 void AuthoritativeClient::vote_skip(uint64_t scene){std::lock_guard lock(impl_->mutex);std::vector<uint8_t> bytes;put64(bytes,impl_->world->epoch);put64(bytes,++impl_->command_sequence);put64(bytes,scene);impl_->enqueue(wire::Message::Skip,std::move(bytes));}
 void AuthoritativeClient::request_snapshot(){std::lock_guard lock(impl_->mutex);impl_->enqueue(wire::Message::SnapshotRequest);}
 void AuthoritativeClient::acknowledge_native_events(uint64_t epoch,const NativeEventCursors& consumed){std::lock_guard lock(impl_->mutex);std::vector<uint8_t> bytes;put64(bytes,epoch);for(auto cursor:consumed)put64(bytes,cursor);impl_->enqueue(wire::Message::NativeEventsAck,std::move(bytes));}
+bool AuthoritativeClient::purchase(const shop::Order& order){
+    auto& p=*impl_;std::lock_guard lock(p.mutex);
+    if(!p.state.connected || p.stopping || p.commands.size()>=128 || !p.world)return false;
+    const auto v=shop::view(*p.world,p.state.player);
+    if(!v.round || v.epoch!=order.epoch || v.round!=order.round ||
+       order.serial!=v.serial+1 || order.item>=std::size(shop::items))return false;
+    std::vector<uint8_t> bytes;
+    put64(bytes,order.epoch);put32(bytes,order.round);put32(bytes,order.serial);put32(bytes,order.item);
+    p.enqueue(wire::Message::SurvivalPurchase,std::move(bytes));
+    return true;
+}
 bool AuthoritativeClient::send_chat(const std::string& text){
     const auto normalized=normalize_chat_text(text);if(!normalized)return false;
     auto& p=*impl_;std::lock_guard lock(p.mutex);

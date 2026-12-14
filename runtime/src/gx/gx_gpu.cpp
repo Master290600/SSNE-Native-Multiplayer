@@ -20,13 +20,23 @@
 #include <vector>
 
 #include "gx_gl.h"
+#include "ssne/native_survival.h"
+#include "ssne/hand_grenade_hud_atlas.h"
+#include "gx_fxaa_shader.h"
+#include "gx_hd_sky.h"
+#include "gx_copy_shader.h"
+#include "gx_wide_angle_shader.h"
 #include "gc/sha256.h"
 #include "hd_crosshair_atlas.h"
 #include "hd_frontend.h"
 #include "hd_texture_levels.h"
 #include "hd_hud_font.h"
 #include "hd_texture_upload_scale.h"
+#include "hd_texture_runtime.h"
+#include "gc/hd_level_alias.h"
+#include "vulkan_hd_stream.h"
 #include "gx_gpu_frame.h"
+#include "gx_shader_source.h"
 #include "ssne/movie_presentation.h"
 #include "gx_view_overlay.h"
 #include "ssne/gx_gpu.h"
@@ -518,6 +528,9 @@ gx::hd::Levels g_hd_levels;
 std::mutex g_hd_level_mutex;
 std::atomic<bool> g_hd_level_pending{false};
 std::string g_hd_queued_level;
+bool g_hd_queued_custom=false, g_hd_custom=false;
+gx::vulkan::HdStream g_hd_stream;
+std::unordered_map<std::string, std::vector<uint64_t>> g_hd_waiting;
 std::string g_hd_level;
 std::unordered_map<std::string, HdTexture> g_hd_textures;
 std::array<std::string,3> g_hd_rocket_keys;
@@ -528,53 +541,18 @@ bool g_hd_netricsa_background_traced = false;
 
 // The same five authored sky faces use a negative V period in PAL Alevel9_4.
 // Pin these by their decoded PAL texture keys rather than replacing general GX wrap.
-constexpr const char* a9_sky_face_keys[] = {
-    "gx1_512x512_935465b26fe8adc8.tga", "gx1_512x512_6f4a54193126d413.tga",
-    "gx1_512x512_d7c56072deaa9b84.tga", "gx1_512x512_d3d12b77a3008616.tga",
-    "gx1_512x512_bceac47c10dc88ed.tga",
-};
+using gx::hd::a9_sky_face_keys;
 GLuint g_a94_sky_handles[std::size(a9_sky_face_keys)]{};
 bool g_a94_sky_resident = false;
 
-constexpr struct {
-    std::string_view key;
-    std::string_view rgba_sha256;
-    const char* plane;
-} a114_sky_faces[] = {
-    {"gx1_512x512_d6785b1e21530cc5.tga", "33cd0d494dc26464600425884799e50218ae5d1a37e3bc3dd2ff84dc9ad1671d", "z=-317"},
-    {"gx1_512x512_563813ec20801c32.tga", "41353af283142a3c00286b7aaae330060c0e8a5460b3afe917c31d5b9c5c1e55", "x=1885"},
-    {"gx1_512x512_bb3af7d50dd2abe3.tga", "f2035e4be25f96561186c03deb326806d79ddab30ee01d22d2548b4b58af7efd", "z=-67"},
-    {"gx1_512x512_866f329cbb86d3a0.tga", "83147901c5974107bab78768a19728ef10ece4d1214967735f9569599526a4cf", "x=1635"},
-    {"gx1_512x512_9f72d3919eb46259.tga", "be6322d21f024a98aafd3ed5f004bc0703df7683a2dd61e2196ee17223c57282", "y=256"},
-};
+using namespace gx::hd_sky;
 std::array<GLuint, std::size(a114_sky_faces)> g_a114_handles{};
 bool g_a114_panorama_ready = false;
 std::atomic<bool> g_a114_capture_sky_raw{false};
 unsigned g_a114_observed_faces = 0;
 
-int a114_dependency(std::string_view key) {
-    for (size_t i = 0; i < std::size(a114_sky_faces); ++i) {
-        if (key == a114_sky_faces[i].key) return int(i);
-    }
-    return -1;
-}
-
-bool a114_asset_matches(int face, const gx::hd::Image& image) {
-    if (face < 0 || image.w != 1024 || image.h != 1024) return false;
-    gc::Sha256 digest;
-    digest.update(image.rgba.data(), image.rgba.size() * sizeof(uint32_t));
-    return gc::Sha256::hex(digest.finish()) == a114_sky_faces[face].rgba_sha256;
-}
 // This edition of the Elephant Gunner atlas lost diffuse RGB in its
 // low-alpha regions. PAL uses that alpha as material data, not coverage.
-constexpr std::string_view elephant_key = "gx1_256x256_0c1d7e8213afbc28.tga";
-bool elephant_atlas_needs_repair(const std::string& key, const gx::hd::Image& image) {
-    if (key != elephant_key || image.w != 1024 || image.h != 1024) return false;
-    gc::Sha256 digest;
-    digest.update(image.rgba.data(), image.rgba.size() * sizeof(uint32_t));
-    return gc::Sha256::hex(digest.finish()) ==
-        "76019b552a7c9985b769e5e0d0d9f5d472c422de1b2e04800eb332ea549bc248";
-}
 int g_hd_configured_scale = -1;
 
 int hd_upload_scale() {
@@ -590,16 +568,66 @@ int hd_upload_scale() {
     return scale;
 }
 
+size_t upload_hd_image(const std::string& key, const gx::hd::Pack::Dimensions& original,
+                       gx::hd::Image& image, bool repair_pal_rgb) {
+    const GLuint texture = make_tex(image.w, image.h, RGBA8, RGBA, UNSIGNED_BYTE, image.rgba.data());
+    const int max_level = int(std::log2(std::max(image.w, image.h)));
+    TexParameteri(TEXTURE_2D, TEXTURE_MAX_LEVEL, max_level);
+    GenerateMipmap(TEXTURE_2D);
+    if (const auto error = GetError()) {
+        fprintf(stderr, "[hd-textures] upload failed for %s (0x%x)\n", key.c_str(), unsigned(error));
+        sc_delete_texture(texture);
+        return 0;
+    }
+    const int extra = int(std::ceil(std::log2(double(image.w / original.w))));
+    const auto bytes = gx::hd::rgba8_mip_bytes(image.w, image.h);
+    const bool signed_face = a114_asset_matches(a114_dependency(key), image);
+    const bool prompt_atlas = gx::hd::has_repaintable_prompts(key);
+    g_hd_textures.emplace(key, HdTexture{texture, extra, bytes, signed_face, repair_pal_rgb,
+        prompt_atlas || repair_pal_rgb ? std::move(image) : gx::hd::Image{}});
+    return bytes;
+}
+
+// Decode level-specific replacements off-thread. The GL context stays on the
+// render thread. A texture used before arrival falls back to its original GX
+// image, then gets a fresh lookup once its replacement is available.
+void pump_level_images() {
+    if (g_hd_waiting.empty()) return;
+    size_t budget = 8u << 20;
+    for (unsigned i=0; i<3 && budget; ++i) {
+        auto result = g_hd_stream.take(budget, i==0);
+        if (!result) break;
+        const auto& key=result->key.first;
+        auto pending=g_hd_waiting.find(key);
+        if (pending==g_hd_waiting.end()) continue;
+        auto& image=result->image;
+        if (!image.rgba.empty()) {
+            budget-=std::min(budget,image.rgba.size()*sizeof(uint32_t));
+            if (upload_hd_image(key,result->original,image,false)) {
+                for (auto id:pending->second)
+                    if (auto t=g_textures.find(id); t!=g_textures.end()) t->second.checked=false;
+            }
+        }
+        g_hd_waiting.erase(pending);
+        if (g_hd_waiting.empty())
+            fprintf(stderr,"[hd-textures] level stream complete (%s, resident=%zu)\n",
+                    g_hd_level.c_str(),g_hd_textures.size());
+    }
+}
+
 void update_hd_pack() {
     const bool requested = g_hd_requested.load(std::memory_order_relaxed);
     bool level_changed = false;
     if (g_hd_level_pending.exchange(false)) {
         const std::lock_guard lock(g_hd_level_mutex);
-        level_changed = g_hd_level != g_hd_queued_level;
+        level_changed = g_hd_level != g_hd_queued_level || g_hd_custom != g_hd_queued_custom;
+        g_hd_custom = g_hd_queued_custom;
         g_hd_level = g_hd_queued_level;
     }
     const bool pack_changed = requested != g_hd_enabled;
     if (!pack_changed && !(requested && level_changed)) return;
+    g_hd_stream.reset();
+    g_hd_waiting.clear();
     g_hd_enabled = requested;
     // Invalidate before any deletions; recycled GL names cannot retain sky identity.
     std::fill(std::begin(g_a94_sky_handles), std::end(g_a94_sky_handles), 0);
@@ -667,29 +695,26 @@ void update_hd_pack() {
             mip_bytes += resident->second.mip_bytes;
             continue;
         }
+        // Keep shared atlases, prompt edits and special sky dependencies on
+        // their original startup path. Custom maps need only their base set.
+        if (g_hd_custom && !g_hd_levels.includes({}, key) && !a114_dependencies &&
+            g_hd_level != "alevel9_4" && key != gx::hd::elephant_key &&
+            key != gx::hd::netricsa_background_key && !gx::hd::has_repaintable_prompts(key) &&
+            std::find(g_hd_rocket_keys.begin(),g_hd_rocket_keys.end(),key)==g_hd_rocket_keys.end()) {
+            g_hd_waiting.try_emplace(key);
+            g_hd_stream.enqueue({{key,0},g_hd_directory/key,original,scale,{},nullptr});
+            continue;
+        }
         gx::hd::Image image;
         if (!gx::hd::load(g_hd_directory / key, original.w, original.h, image)) {
             fprintf(stderr, "[hd-textures] rejected %s\n", key.c_str());
             continue;
         }
-        const bool repair_pal_rgb = elephant_atlas_needs_repair(key, image);
+        const bool repair_pal_rgb = gx::hd::elephant_atlas_needs_repair(key, image);
         gx::hd::limit_upload_scale(image, original.w, original.h, scale);
         if (key == gx::hd::hud_crosshair_key) gx::hd::clear_pal_uzi_gutter(image.rgba, image.w);
-        const GLuint texture = make_tex(image.w, image.h, RGBA8, RGBA, UNSIGNED_BYTE, image.rgba.data());
-        const int max_level = int(std::log2(std::max(image.w, image.h)));
-        TexParameteri(TEXTURE_2D, TEXTURE_MAX_LEVEL, max_level);
-        GenerateMipmap(TEXTURE_2D);
-        if (const auto error = GetError()) {
-            fprintf(stderr, "[hd-textures] upload failed for %s (0x%x)\n", key.c_str(), unsigned(error));
-            sc_delete_texture(texture);
-            continue;
-        }
-        const int extra = int(std::ceil(std::log2(double(image.w / original.w))));
-        const auto bytes = gx::hd::rgba8_mip_bytes(image.w, image.h);
-        const bool signed_face = a114_asset_matches(a114_dependency(key), image);
-        const bool prompt_atlas = gx::hd::has_repaintable_prompts(key);
-        g_hd_textures.emplace(key, HdTexture{texture, extra, bytes, signed_face, repair_pal_rgb,
-            prompt_atlas || repair_pal_rgb ? std::move(image) : gx::hd::Image{}});
+        const auto bytes = upload_hd_image(key, original, image, repair_pal_rgb);
+        if (!bytes) continue;
         mip_bytes += bytes;
         ++uploaded;
     }
@@ -750,51 +775,7 @@ GLuint upload_hd_atlas_with_prompts(const Texture& texture, gx::hd::Image image)
 void repair_elephant_atlas(const Texture& stock, HdTexture& replacement) {
     replacement.repair_pal_rgb = false;
     auto image = std::move(replacement.cpu_image);
-    const auto channel = [](uint32_t pixel, unsigned shift) { return float((pixel >> shift) & 255); };
-    const auto weight = [](float t) {
-        t = std::clamp(t, 0.f, 1.f);
-        return t * t * (3.f - 2.f * t);
-    };
-
-    // Sample stock RGB as straight color, including texels whose material
-    // alpha is zero. Keep the HD RGB wherever that edition painted it.
-    const float scale = float(stock.w) / image.w;
-    std::vector<std::pair<int, float>> columns(image.w);
-    for (int x = 0; x < image.w; ++x) {
-        const auto src = std::clamp((x + .5f) * scale - .5f, 0.f, float(stock.w - 1));
-        columns[x] = {int(src), src - int(src)};
-    }
-    for (int y = 0; y < image.h; ++y) {
-        const auto src_y = std::clamp((y + .5f) * scale - .5f, 0.f, float(stock.h - 1));
-        const int iy = int(src_y);
-        const float fy = src_y - iy;
-        const auto* row = stock.rgba.data() + size_t(iy) * stock.w;
-        const auto* below = stock.rgba.data() + size_t(std::min(iy + 1, stock.h - 1)) * stock.w;
-        for (int x = 0; x < image.w; ++x) {
-            const auto [ix, fx] = columns[x];
-            const int right = std::min(ix + 1, stock.w - 1);
-            const auto sample = [&](unsigned shift) {
-                return std::lerp(std::lerp(channel(row[ix], shift), channel(row[right], shift), fx),
-                                 std::lerp(channel(below[ix], shift), channel(below[right], shift), fx), fy);
-            };
-            const float material = weight((80.f - sample(24)) / 64.f);
-            if (material == 0.f) continue;
-            auto& target = image.rgba[size_t(y) * image.w + x];
-            const auto luminance = [](float r, float g, float b) { return .25f*r + .60f*g + .15f*b; };
-            const std::array rgb{sample(0), sample(8), sample(16)};
-            const auto original_light = luminance(rgb[0], rgb[1], rgb[2]);
-            const auto hd_light = luminance(channel(target, 0), channel(target, 8), channel(target, 16));
-            const auto missing_color = weight((.78f - hd_light / std::max(original_light, 1.f)) * 2.f);
-            const auto amount = material * missing_color;
-            if (amount == 0.f) continue;
-            uint32_t repaired = target & 0xff000000u;
-            for (unsigned c = 0; c < rgb.size(); ++c) {
-                const auto shift = c * 8;
-                repaired |= uint32_t(std::lround(std::lerp(channel(target, shift), rgb[c], amount))) << shift;
-            }
-            target = repaired;
-        }
-    }
+    gx::hd::repair_elephant_pixels(stock, image);
 
     sc_active(0);
     sc_texture(0, replacement.texture);
@@ -809,17 +790,17 @@ GLuint hd_texture_for(const Texture& texture, GlTex& resident, int& max_lod, con
     if (!resident.checked) {
         resident.checked = true;
         if (g_hd_pack.might_match(texture.w, texture.h)) {
-            std::string key;
-            if (texture.pal_hud_crosshair) {
-                key = gx::hd::hud_crosshair_key;
-            } else if (texture.hd_prompt_key) {
-                key = texture.hd_prompt_key;
-            } else if (g_hd_pack.contains(gx::hd::frontend_sheet_key) &&
-                       gx::hd::is_pal_frontend_sheet(texture.w, texture.h, texture.rgba)) {
-                key = gx::hd::frontend_sheet_key;
-            } else {
-                key = gx::hd::filename(texture.w, texture.h, texture.rgba);
+            const auto key = gx::hd::replacement_key(g_hd_pack, texture);
+            // Only request donor textures actually used by a Survival actor.
+            if (native_survival_enabled() && !g_hd_textures.contains(key) &&
+                !g_hd_waiting.contains(key) && g_hd_pack.contains(key) &&
+                !g_hd_levels.includes(g_hd_level,key) &&
+                (g_hd_levels.includes("clevel5_4",key) || g_hd_levels.includes("rlevel2_3",key))) {
+                g_hd_waiting.try_emplace(key);
+                g_hd_stream.enqueue({{key,0},g_hd_directory/key,g_hd_pack.entries().at(key),hd_upload_scale(),{},nullptr});
             }
+            if (auto it=g_hd_waiting.find(key); it!=g_hd_waiting.end())
+                it->second.push_back(texture.id);
             resident.menu_background = key == gx::hd::menu_background_key;
             resident.rocket_ammo_atlas = !g_hd_rocket_keys[0].empty() && key == g_hd_rocket_keys[0];
             if (const auto found = g_hd_textures.find(key);
@@ -1105,388 +1086,6 @@ template <size_t N, class T> bool changed(T (&cache)[N], const T* v, bool force)
 }
 std::unordered_map<std::string, Program> g_programs;
 
-const char* kFixedK[8] = {"255", "223", "191", "159", "128", "96", "64", "32"};
-
-std::string konst_color(uint32_t sel) {
-    if (sel < 8) return std::string("ivec3(") + kFixedK[sel] + ")";
-    if (sel >= 12 && sel <= 15) return "u_konst[" + std::to_string(sel - 12) + "].rgb";
-    if (sel >= 16) return "ivec3(u_konst[" + std::to_string((sel - 16) & 3) + "][" + std::to_string((sel - 16) >> 2) + "])";
-    return "ivec3(0)";
-}
-std::string konst_alpha(uint32_t sel) {
-    if (sel < 8) return kFixedK[sel];
-    if (sel >= 12 && sel <= 15) return "u_konst[" + std::to_string(sel - 12) + "].a";
-    if (sel >= 16) return "u_konst[" + std::to_string((sel - 16) & 3) + "][" + std::to_string((sel - 16) >> 2) + "]";
-    return "0";
-}
-
-std::string color_in(uint32_t sel, const StageCfg& st) {
-    switch (sel) {
-    case 0: return "R[0].rgb"; case 1: return "R[0].aaa";
-    case 2: return "R[1].rgb"; case 3: return "R[1].aaa";
-    case 4: return "R[2].rgb"; case 5: return "R[2].aaa";
-    case 6: return "R[3].rgb"; case 7: return "R[3].aaa";
-    case 8: return "tx.rgb"; case 9: return "tx.aaa";
-    case 10: return "rc.rgb"; case 11: return "rc.aaa";
-    case 12: return "ivec3(255)"; case 13: return "ivec3(128)";
-    case 14: return konst_color(st.kcsel);
-    default: return "ivec3(0)";
-    }
-}
-std::string alpha_in(uint32_t sel, const StageCfg& st) {
-    switch (sel) {
-    case 0: return "R[0].a"; case 1: return "R[1].a"; case 2: return "R[2].a"; case 3: return "R[3].a";
-    case 4: return "tx.a"; case 5: return "rc.a"; case 6: return konst_alpha(st.kasel);
-    default: return "0";
-    }
-}
-
-const char* kComp[8] = {"false", "(a < r)", "(a == r)", "(a <= r)", "(a > r)", "(a != r)", "(a >= r)", "true"};
-
-// Mode 1 (GPU vertex processing): lighting and texture coordinate generation, mirroring decode_vertices_fast
-// (same expressions in the same order; the per-batch parameters come from GpuXf, the configuration is baked in).
-std::string gen_vs_tl(const GpuVcfg& vc) {
-    const GpuVtxLayout L = gpu_vtx_layout(vc.attrs);
-    std::string s = "#version 330 core\n"
-                    "layout(location=0) in vec4 a_pos;\nlayout(location=1) in vec4 a_col0;\nlayout(location=2) in vec4 a_col1;\n";
-    if (vc.attrs & VA_GEO) s += "layout(location=3) in vec3 a_vpos;\nlayout(location=4) in vec3 a_vnrm;\n";
-    if (vc.attrs & VA_RPOS) s += "layout(location=5) in vec3 a_rpos;\n";
-    if (vc.attrs & VA_RNRM) s += "layout(location=6) in vec3 a_rnrm;\n";
-    for (int i = 0; i < 8; i++)
-        if (L.tc[i] >= 0) s += "layout(location=" + std::to_string(7 + i) + ") in vec2 a_tc" + std::to_string(i) + ";\n";
-    s += "uniform vec4 u_vp0, u_vp1;\nuniform vec2 u_efb;\n"
-         "uniform vec4 u_tm[24], u_pm[24], u_mat[2], u_amb[2], u_lpos[8], u_ldir[8], u_lcol[8], u_latt[16];\n"
-         "uniform int u_lmask[4];\n"
-         "out vec4 v_col0, v_col1;\n";
-    for (uint32_t i = 0; i < vc.ntg; i++) s += "out vec3 v_tex" + std::to_string(i) + ";\n";
-    s += "void main() {\n"
-         "  vec4 p = a_pos;\n"
-         "  float px = p.x * u_vp0.x + u_vp1.x * p.w;\n"
-         "  float py = p.y * u_vp0.y + u_vp1.y * p.w;\n"
-         "  float pz = (p.z * u_vp0.z + u_vp1.z * p.w) * (1.0 / 16777216.0);\n"
-         "  gl_Position = vec4(px * 2.0 / u_efb.x - p.w, py * 2.0 / u_efb.y - p.w, pz * 2.0 - p.w, p.w);\n"
-         "  gl_ClipDistance[0] = p.z + p.w + abs(p.w) * 1e-5;\n  gl_ClipDistance[1] = -p.z + abs(p.w) * 1e-5;\n"
-         "  gl_ClipDistance[2] = p.w - 1e-5;\n"
-         "  vec4 vc0 = a_col0 * 255.0, vc1 = a_col1 * 255.0;\n";
-    s += "  vec4 c0 = vec4(0.0), c1 = vec4(0.0);\n";
-    for (uint32_t c = 0; c < vc.lchans; c++) {
-        std::string cs = std::to_string(c), vcol = (vc.attrs & (c ? VA_VCOL1 : VA_VCOL0)) ? "vc" + cs : "vec4(255.0)";
-        for (int part = 0; part < 2; part++) {
-            uint32_t lp = vc.lp[c][part];
-            std::string sw = part ? ".a" : ".rgb", dst = "c" + cs + sw;
-            std::string mat = (lp & 2) ? vcol + sw : "u_mat[" + cs + "]" + sw;
-            std::string amb = (lp & 4) ? vcol + sw : "u_amb[" + cs + "]" + sw;
-            if (!(lp & 1)) { s += "  " + dst + " = " + mat + ";\n"; continue; }
-            std::string ty = part ? "float" : "vec3";
-            s += "  { " + ty + " lit = " + amb + ";\n";
-            uint32_t fn = lp >> 3 & 3;
-            bool atten = lp >> 5 & 1, spot = lp >> 6 & 1;
-            // Which lights: a uniform (u_lmask[channel * 2 + part]), so light combinations don't each need a program.
-            // Light geometry as in light_geo (recomputed per part: same expressions, same results).
-            std::string mask = "u_lmask[" + std::to_string(c * 2 + uint32_t(part)) + "]";
-            for (int l = (lp >> 8) ? 0 : 8; l < 8; l++) {
-                std::string n = std::to_string(l), a = "u_latt[" + std::to_string(2 * l) + "]", b = "u_latt[" + std::to_string(2 * l + 1) + "]";
-                std::string diff = fn == 0 ? "1.0" : fn == 1 ? "ndl" : "max(0.0, ndl)";
-                s += "    if ((" + mask + " & " + std::to_string(1 << l) + ") != 0) {\n"
-                     "      vec3 L" + n + " = u_lpos[" + n + "].xyz - a_vpos;\n"
-                     "      float d2_" + n + " = L" + n + ".x * L" + n + ".x + L" + n + ".y * L" + n + ".y + L" + n + ".z * L" + n + ".z;\n"
-                     "      float d_" + n + " = sqrt(d2_" + n + ");\n"
-                     "      if (d_" + n + " > 0.0) L" + n + " /= d_" + n + ";\n"
-                     "      float ndl = a_vnrm.x * L" + n + ".x + a_vnrm.y * L" + n + ".y + a_vnrm.z * L" + n + ".z;\n";
-                s += "      float diff = " + diff + ", att = 1.0;\n";
-                if (atten) {
-                    if (spot)
-                        s += "      float ca = max(0.0, -(L" + n + ".x * u_ldir[" + n + "].x + L" + n + ".y * u_ldir[" + n + "].y + L" + n +
-                             ".z * u_ldir[" + n + "].z));\n"
-                             "      float num = max(0.0, " + a + ".x + " + a + ".y * ca + " + a + ".z * ca * ca);\n"
-                             "      float den = " + a + ".w + " + b + ".x * d_" + n + " + " + b + ".y * d2_" + n + ";\n";
-                    else
-                        s += "      float h = a_vnrm.x * u_ldir[" + n + "].x + a_vnrm.y * u_ldir[" + n + "].y + a_vnrm.z * u_ldir[" + n + "].z;\n"
-                             "      float cc = ndl > 0.0 ? max(0.0, h) : 0.0;\n"
-                             "      float num = max(0.0, " + a + ".x + " + a + ".y * cc + " + a + ".z * cc * cc);\n"
-                             "      float den = " + a + ".w + " + b + ".x * cc + " + b + ".y * cc * cc;\n";
-                    s += "      att = den > 0.0 ? num / den : num;\n";
-                }
-                s += "      lit += u_lcol[" + n + "]" + sw + " * diff * att; }\n";
-            }
-            s += "    " + dst + " = " + mat + " * clamp(lit / 255.0, 0.0, 1.0); }\n";
-        }
-    }
-    s += "  v_col0 = clamp(floor(c0 + 0.5), 0.0, 255.0);\n  v_col1 = clamp(floor(c1 + 0.5), 0.0, 255.0);\n";
-    for (uint32_t t = 0; t < vc.ntg; t++) {
-        uint32_t tg = vc.tg[t], type = tg & 7, src = tg >> 3 & 31, es = tg >> 11 & 7;
-        bool stq = tg >> 8 & 1, abc1 = tg >> 9 & 1, dnorm = tg >> 10 & 1;
-        std::string ts = std::to_string(t), r0 = std::to_string(3 * t), r1 = std::to_string(3 * t + 1), r2 = std::to_string(3 * t + 2);
-        s += "  vec3 tg" + ts + ";\n  { float s, t, q;\n";
-        if (type == 0) {
-            s += "    vec4 inp = vec4(0.0, 0.0, 1.0, 1.0);\n";
-            if (src == 0 && (vc.attrs & VA_RPOS)) s += "    inp.xyz = a_rpos;\n";
-            else if (src == 1 && (vc.attrs & VA_RNRM)) s += "    inp.xyz = a_rnrm;\n";
-            else if (src >= 5 && src <= 12) s += L.tc[src - 5] >= 0 ? "    inp.xy = a_tc" + std::to_string(src - 5) + ";\n" : "    inp.xy = vec2(0.0);\n";
-            if (!abc1) s += "    inp.z = 1.0;\n";
-            auto row = [&](const std::string& r) {
-                return "u_tm[" + r + "].x * inp.x + u_tm[" + r + "].y * inp.y + u_tm[" + r + "].z * inp.z + u_tm[" + r + "].w * inp.w";
-            };
-            s += "    s = " + row(r0) + ";\n    t = " + row(r1) + ";\n    q = " + (stq ? row(r2) : std::string("1.0")) + ";\n";
-        } else if (type == 1) {
-            s += "    s = tg" + std::to_string(es) + ".x; t = tg" + std::to_string(es) + ".y; q = tg" + std::to_string(es) + ".z;\n";
-        } else {
-            s += "    s = c0.r / 255.0; t = c0.g / 255.0; q = 1.0;\n";
-        }
-        if (vc.dual) {
-            if (dnorm) s += "    { float len = sqrt(s * s + t * t + q * q); if (len > 0.0) { s /= len; t /= len; q /= len; } }\n";
-            auto row = [&](const std::string& r) {
-                return "u_pm[" + r + "].x * s + u_pm[" + r + "].y * t + u_pm[" + r + "].z * q + u_pm[" + r + "].w";
-            };
-            s += "    { float s2 = " + row(r0) + ", t2 = " + row(r1) + ", q2 = " + (stq ? row(r2) : std::string("1.0")) +
-                 ";\n      s = s2; t = t2; q = q2; }\n";
-        }
-        s += "    tg" + ts + " = vec3(s, t, q); }\n  v_tex" + ts + " = tg" + ts + ";\n";
-    }
-    s += "}\n";
-    return s;
-}
-
-std::string gen_vs(int ntex) {
-    std::string s = "#version 330 core\n"
-                    "layout(location=0) in vec4 a_pos;\nlayout(location=1) in vec4 a_col0;\nlayout(location=2) in vec4 a_col1;\n";
-    for (int i = 0; i < ntex; i++) s += "layout(location=" + std::to_string(3 + i) + ") in vec3 a_tex" + std::to_string(i) + ";\n";
-    s += "uniform vec4 u_vp0, u_vp1;\nuniform vec2 u_efb;\nout vec4 v_col0, v_col1;\n";
-    for (int i = 0; i < ntex; i++) s += "out vec3 v_tex" + std::to_string(i) + ";\n";
-    s += "void main() {\n"
-         "  vec4 p = a_pos;\n"
-         "  float px = p.x * u_vp0.x + u_vp1.x * p.w;\n"
-         "  float py = p.y * u_vp0.y + u_vp1.y * p.w;\n"
-         "  float pz = (p.z * u_vp0.z + u_vp1.z * p.w) * (1.0 / 16777216.0);\n"
-         "  gl_Position = vec4(px * 2.0 / u_efb.x - p.w, py * 2.0 / u_efb.y - p.w, pz * 2.0 - p.w, p.w);\n"
-         "  // GX clips z < -w and z > 0; geometry exactly on a plane (common for full-screen quads) must survive\n"
-         "  gl_ClipDistance[0] = p.z + p.w + abs(p.w) * 1e-5;\n  gl_ClipDistance[1] = -p.z + abs(p.w) * 1e-5;\n"
-         "  gl_ClipDistance[2] = p.w - 1e-5;\n"
-         "  v_col0 = a_col0 * 255.0;\n  v_col1 = a_col1 * 255.0;\n";
-    for (int i = 0; i < ntex; i++) s += "  v_tex" + std::to_string(i) + " = a_tex" + std::to_string(i) + ";\n";
-    s += "}\n";
-    return s;
-}
-
-std::string gen_fs(const DrawCfg& c, int ntex, bool zsnap) {
-    std::string s = "#version 330 core\n";
-    s += "in vec4 v_col0, v_col1;\n";
-    for (int i = 0; i < ntex; i++) s += "in vec3 v_tex" + std::to_string(i) + ";\n";
-    s += "uniform sampler2D u_samp[8];\nuniform ivec4 u_reg[4];\nuniform ivec4 u_konst[4];\nuniform ivec4 u_aref;\n"
-         "uniform vec2 u_stscale[16];\nuniform float u_calpha;\nuniform vec2 u_zrange;\n"
-         "uniform vec4 u_fog;   // a, c, b magnitude, b shift\nuniform ivec4 u_fogcolor;\n"
-         "uniform ivec4 u_indmtx[6];  // per matrix: (ma, mc, me, shift), (mb, md, mf, 0)\n"
-         "uniform vec2 u_texsz[8];    // texture size per map (game texels)\nuniform vec2 u_su[8];  // SU scale per texcoord\n"
-         "layout(location=0, index=0) out vec4 o_col;\nlayout(location=0, index=1) out vec4 o_src1;\n"
-         "void main() {\n"
-         "  ivec4 R[4];\n  R[0] = u_reg[0]; R[1] = u_reg[1]; R[2] = u_reg[2]; R[3] = u_reg[3];\n"
-         "  ivec4 ras0 = ivec4(floor(v_col0 + 0.5)), ras1 = ivec4(floor(v_col1 + 0.5));\n"
-         "  float zsnap = gl_FragCoord.z;\n";
-    if (zsnap)  // only for draws touching a clip plane (see gx_gpu_record.cpp): writing depth disables early z
-        s += "  // Depth on the near/far clip planes is snapped exactly to the plane, so geometry lying on a plane (screen\n"
-             "  // quads) and geometry clipped by it compare equal, like on the console.\n"
-             "  if (abs(zsnap - u_zrange.x) < 4e-6) zsnap = u_zrange.x; else if (abs(zsnap - u_zrange.y) < 4e-6) zsnap = u_zrange.y;\n"
-             "  zsnap = clamp(zsnap, 0.0, 1.0);\n"
-             "  gl_FragDepth = zsnap;\n";
-    s += "  ivec4 tx, rc;\n";
-    const char* ch = "rgba";
-    auto fixuv = [&](int coord) {  // fixed-point (1/128 texel) texture coordinate, as the hardware computes it
-        if (coord >= ntex) return std::string("ivec2(0)");
-        std::string v = "v_tex" + std::to_string(coord), n = std::to_string(coord);
-        return "ivec2(" + v + ".xy / (" + v + ".z != 0.0 ? " + v + ".z : 1.0) * u_su[" + n + "] * 128.0)";
-    };
-    // Indirect texturing: a stage can use an indirect command without any indirect lookups (nind 0, its offsets are
-    // then 0; the water's edge in the lost level Forum of Trajan): the variables exist whenever a stage needs them.
-    bool ind_used = c.nind > 0;
-    for (int si = 0; si < c.stages; si++) ind_used |= c.st[si].ind != 0 || c.st[si].ras_chan >= 2;  // (alpha bump)
-    if (ind_used) s += "  ivec3 iind[4]; ivec2 tevc = ivec2(0); int abump = 0;\n";
-    if (c.nind) {
-        for (int i = 0; i < c.nind; i++) {
-            std::string m = std::to_string(c.ind_map[i]);
-            s += "  { ivec2 u = " + fixuv(c.ind_coord[i]) + "; u = ivec2(u.x >> " + std::to_string(c.ind_ss[i]) + ", u.y >> " +
-                 std::to_string(c.ind_ts[i]) + ");\n    ivec4 r = ivec4(floor(texture(u_samp[" + m + "], vec2(u) / 128.0 / u_texsz[" + m +
-                 "]) * 255.0 + 0.5));\n    iind[" + std::to_string(i) + "] = ivec3(r.a, r.b, r.g); }\n";
-        }
-    }
-    for (int si = 0; si < c.stages; si++) {
-        const StageCfg& st = c.st[si];
-        s += "  // stage " + std::to_string(si) + "\n";
-        if (st.ind) {
-            uint32_t cmd = st.ind;
-            uint32_t bt = cmd & 3, fmt = (cmd >> 2) & 3, bias = (cmd >> 4) & 7, bs = (cmd >> 7) & 3, mid = (cmd >> 9) & 15;
-            uint32_t sw = (cmd >> 13) & 7, tw = (cmd >> 16) & 7, fb = (cmd >> 20) & 1;
-            static const char* bump_mask[4] = {"248", "224", "240", "248"};
-            static const char* fmt_mask[4] = {"255", "31", "15", "7"};
-            s += "  { ivec3 crd = " + (int(bt) < c.nind ? "iind[" + std::to_string(bt) + "]" : std::string("ivec3(0)")) + ";\n";
-            if (bs) s += std::string("    abump = crd.") + "xyz"[bs - 1] + " & " + bump_mask[fmt] + ";\n";
-            s += std::string("    crd &= ") + fmt_mask[fmt] + ";\n";
-            for (int k = 0; k < 3; k++)
-                if (bias & (1u << k)) s += std::string("    crd.") + "xyz"[k] + (fmt == 0 ? " -= 128;\n" : " += 1;\n");
-            s += "    ivec2 uv = " + fixuv(st.texcoord) + ";\n    ivec2 tr = ivec2(0);\n";
-            int m = -1;
-            if (mid >= 1 && mid <= 3) {
-                m = int(mid) - 1;
-                std::string a = "u_indmtx[" + std::to_string(2 * m) + "]", b = "u_indmtx[" + std::to_string(2 * m + 1) + "]";
-                s += "    tr = ivec2(" + a + ".x * crd.x + " + a + ".y * crd.y + " + a + ".z * crd.z, " + b + ".x * crd.x + " + b +
-                     ".y * crd.y + " + b + ".z * crd.z) >> 3;\n";
-            } else if (mid >= 5 && mid <= 7) {
-                m = int(mid) - 5;
-                s += "    tr = (uv * crd.x) >> 8;\n";
-            } else if (mid >= 9 && mid <= 11) {
-                m = int(mid) - 9;
-                s += "    tr = (uv * crd.y) >> 8;\n";
-            }
-            if (m >= 0) {
-                std::string sh = "u_indmtx[" + std::to_string(2 * m) + "].w";
-                s += "    tr = " + sh + " >= 0 ? (tr >> " + sh + ") : (tr << -" + sh + ");\n";
-            }
-            auto wrap = [](const std::string& v, uint32_t mode) -> std::string {
-                static const char* sz[6] = {"", "32767", "16383", "8191", "4095", "2047"};
-                if (mode == 0 || mode == 7) return v;
-                if (mode == 6) return "0";
-                return "(" + v + " & " + sz[mode] + ")";
-            };
-            s += "    ivec2 w = ivec2(" + wrap("uv.x", sw) + ", " + wrap("uv.y", tw) + ") + tr;\n";
-            s += fb ? "    tevc += w; }\n" : "    tevc = w; }\n";
-        } else if (ind_used) {
-            s += "  tevc = " + fixuv(st.texcoord) + ";\n";
-        }
-        if (st.tex_enabled && st.ind) {
-            std::string m = std::to_string(st.texmap);
-            s += "  { ivec4 raw = ivec4(floor(texture(u_samp[" + m + "], vec2(tevc) / 128.0 / u_texsz[" + m + "]) * 255.0 + 0.5));\n"
-                 "    tx = ivec4(raw." + ch[st.swap_tex[0]] + ", raw." + ch[st.swap_tex[1]] + ", raw." + ch[st.swap_tex[2]] +
-                 ", raw." + ch[st.swap_tex[3]] + "); }\n";
-        } else if (st.tex_enabled) {
-            std::string tcv = st.texcoord < ntex ? "v_tex" + std::to_string(st.texcoord) : "vec3(0.0)";
-            s += "  { vec3 t = " + tcv + "; float q = t.z != 0.0 ? t.z : 1.0;\n"
-                 "    ivec4 raw = ivec4(floor(texture(u_samp[" + std::to_string(st.texmap) + "], t.xy / q * u_stscale[" +
-                 std::to_string(si) + "]) * 255.0 + 0.5));\n"
-                 "    tx = ivec4(raw." + ch[st.swap_tex[0]] + ", raw." + ch[st.swap_tex[1]] + ", raw." + ch[st.swap_tex[2]] +
-                 ", raw." + ch[st.swap_tex[3]] + "); }\n";
-        } else {
-            s += "  tx = ivec4(255);\n";
-        }
-        if (st.ras_chan >= 2) {
-            s += st.ras_chan == 2 ? "  rc = ivec4(abump);\n" : "  rc = ivec4(abump | (abump >> 5));\n";
-        } else if (st.ras_chan >= 0) {
-            std::string r = st.ras_chan == 0 ? "ras0" : "ras1";
-            s += "  rc = ivec4(" + r + "." + ch[st.swap_ras[0]] + ", " + r + "." + ch[st.swap_ras[1]] + ", " + r + "." +
-                 ch[st.swap_ras[2]] + ", " + r + "." + ch[st.swap_ras[3]] + ");\n";
-        } else {
-            s += "  rc = ivec4(0);\n";
-        }
-        // color
-        uint32_t ce = st.cenv, ae = st.aenv;
-        {
-            uint32_t sd = ce & 15, sc = (ce >> 4) & 15, sb = (ce >> 8) & 15, sa = (ce >> 12) & 15;
-            uint32_t bias = (ce >> 16) & 3, op = (ce >> 18) & 1, clampf = (ce >> 19) & 1, scale = (ce >> 20) & 3;
-            uint32_t dest = (ce >> 22) & 3;
-            s += "  { ivec3 a = " + color_in(sa, st) + " & 255, b = " + color_in(sb, st) + " & 255, cc = " + color_in(sc, st) +
-                 " & 255, d = " + color_in(sd, st) + ";\n    ivec3 v;\n";
-            if (bias == 3) {
-                uint32_t mode = (scale << 1) | op;
-                switch (mode) {
-                case 0: s += "    bool cnd = a.r > b.r; v = d + (cnd ? cc : ivec3(0));\n"; break;
-                case 1: s += "    bool cnd = a.r == b.r; v = d + (cnd ? cc : ivec3(0));\n"; break;
-                case 2: s += "    bool cnd = (a.g * 256 + a.r) > (b.g * 256 + b.r); v = d + (cnd ? cc : ivec3(0));\n"; break;
-                case 3: s += "    bool cnd = (a.g * 256 + a.r) == (b.g * 256 + b.r); v = d + (cnd ? cc : ivec3(0));\n"; break;
-                case 4: s += "    bool cnd = (a.b * 65536 + a.g * 256 + a.r) > (b.b * 65536 + b.g * 256 + b.r); v = d + (cnd ? cc : ivec3(0));\n"; break;
-                case 5: s += "    bool cnd = (a.b * 65536 + a.g * 256 + a.r) == (b.b * 65536 + b.g * 256 + b.r); v = d + (cnd ? cc : ivec3(0));\n"; break;
-                case 6: s += "    v = d + ivec3(greaterThan(a, b)) * cc;\n"; break;
-                default: s += "    v = d + ivec3(equal(a, b)) * cc;\n"; break;
-                }
-            } else {
-                s += "    ivec3 c2 = cc + (cc >> 7);\n";
-                s += std::string("    ivec3 lrp = ((a << 8) + (b - a) * c2 + ") + (op ? "127" : "128") + ") >> 8;\n";
-                s += std::string("    v = d ") + (op ? "- lrp" : "+ lrp") + ";\n";
-                if (bias == 1) s += "    v += 128;\n"; else if (bias == 2) s += "    v -= 128;\n";
-                if (scale == 1) s += "    v *= 2;\n"; else if (scale == 2) s += "    v *= 4;\n"; else if (scale == 3) s += "    v >>= 1;\n";
-            }
-            s += clampf ? "    v = clamp(v, 0, 255);\n" : "    v = clamp(v, -1024, 1023);\n";
-            s += "    ivec3 cres = v;\n";
-            // alpha
-            uint32_t ad = (ae >> 4) & 7, ac = (ae >> 7) & 7, ab = (ae >> 10) & 7, aa = (ae >> 13) & 7;
-            uint32_t abias = (ae >> 16) & 3, aop = (ae >> 18) & 1, aclamp = (ae >> 19) & 1, ascale = (ae >> 20) & 3;
-            uint32_t adest = (ae >> 22) & 3;
-            s += "    int aa = " + alpha_in(aa, st) + " & 255, ab = " + alpha_in(ab, st) + " & 255, ac = " + alpha_in(ac, st) +
-                 " & 255, ad = " + alpha_in(ad, st) + ";\n    int av;\n";
-            if (abias == 3) {
-                uint32_t mode = (ascale << 1) | aop;
-                s += (mode & 1) ? "    av = ad + ((aa == ab) ? ac : 0);\n" : "    av = ad + ((aa > ab) ? ac : 0);\n";
-            } else {
-                s += "    int ac2 = ac + (ac >> 7);\n";
-                s += std::string("    int alrp = ((aa << 8) + (ab - aa) * ac2 + ") + (aop ? "127" : "128") + ") >> 8;\n";
-                s += std::string("    av = ad ") + (aop ? "- alrp" : "+ alrp") + ";\n";
-                if (abias == 1) s += "    av += 128;\n"; else if (abias == 2) s += "    av -= 128;\n";
-                if (ascale == 1) s += "    av *= 2;\n"; else if (ascale == 2) s += "    av *= 4;\n"; else if (ascale == 3) s += "    av >>= 1;\n";
-            }
-            s += aclamp ? "    av = clamp(av, 0, 255);\n" : "    av = clamp(av, -1024, 1023);\n";
-            s += "    R[" + std::to_string(dest) + "].rgb = cres;\n";
-            s += "    R[" + std::to_string(adest) + "].a = av; }\n";
-        }
-    }
-    s += "  ivec4 o = clamp(R[0], 0, 255);\n";
-    if (!c.atest_always) {
-        uint32_t ac = c.alpha_cmp;
-        uint32_t f0 = (ac >> 16) & 7, f1 = (ac >> 19) & 7, logic = (ac >> 22) & 3;
-        std::string c0 = kComp[f0], c1 = kComp[f1];
-        auto sub = [](std::string e, const char* ref) {
-            for (size_t p; (p = e.find(" r)")) != std::string::npos;) e.replace(p, 3, std::string(" ") + ref + ")");
-            for (size_t p; (p = e.find("(a ")) != std::string::npos;) e.replace(p, 3, "(o.a ");
-            return e;
-        };
-        std::string r0 = sub(c0, "u_aref.x"), r1 = sub(c1, "u_aref.y");
-        const char* ops[4] = {"&&", "||", "!=", "=="};
-        s += "  if (!((" + r0 + ") " + ops[logic] + " (" + r1 + "))) discard;\n";
-    }
-    if (c.fog_sel >= 2) {  // GX fog (same math as the software renderer)
-        s += "  { int zi = int(zsnap * 16777215.0 + 0.5);\n";
-        s += c.fog_proj == 0 ? "    float den = u_fog.z - float(zi >> int(u_fog.w));\n    float ze = den != 0.0 ? (u_fog.x * 16777216.0) / den : 0.0;\n"
-                             : "    float ze = u_fog.x * float(zi) / 16777216.0;\n";
-        s += "    float f = clamp(ze - u_fog.y, 0.0, 1.0);\n";
-        switch (c.fog_sel) {
-        case 4: s += "    f = 1.0 - exp2(-8.0 * f);\n"; break;
-        case 5: s += "    f = 1.0 - exp2(-8.0 * f * f);\n"; break;
-        case 6: s += "    f = exp2(-8.0 * (1.0 - f));\n"; break;
-        case 7: s += "    f = exp2(-8.0 * (1.0 - f) * (1.0 - f));\n"; break;
-        default: break;
-        }
-        s += "    int ifog = int(floor(f * 256.0 + 0.5));\n    o.rgb = (o.rgb * (256 - ifog) + u_fogcolor.rgb * ifog) >> 8; }\n";
-    }
-    s += c.const_alpha_en ? "  o_col = vec4(vec3(o.rgb) / 255.0, u_calpha);\n" : "  o_col = vec4(o) / 255.0;\n";
-    s += "  o_src1 = vec4(float(o.a) / 255.0);\n}\n";
-    return s;
-}
-
-void program_key(std::string& k, const DrawCfg& c, int ntex, bool zsnap, const GpuVcfg& vc) {
-    k.clear();
-    auto put = [&](uint32_t v) { k.append(reinterpret_cast<const char*>(&v), 4); };
-    put(vc.mode);
-    if (vc.mode == 1) {
-        put(vc.attrs); put(vc.ntg); put(vc.dual); put(vc.lchans);
-        for (uint32_t t = 0; t < vc.ntg; t++) put(vc.tg[t]);
-        for (int ch = 0; ch < 2; ch++)  // light masks are uniforms: only whether a part has lights at all
-            for (int part = 0; part < 2; part++) put((vc.lp[ch][part] & 0xFF) | ((vc.lp[ch][part] >> 8) ? 0x100u : 0u));
-    }
-    put(uint32_t(c.stages)); put(uint32_t(ntex));
-    for (int i = 0; i < c.stages; i++) {
-        const StageCfg& st = c.st[i];
-        put(st.cenv); put(st.aenv);
-        put(uint32_t(st.texmap) | uint32_t(st.texcoord) << 4 | uint32_t(st.tex_enabled) << 8 | uint32_t(st.ras_chan + 1) << 9);
-        put(st.kcsel | st.kasel << 8);
-        uint32_t sw = 0;
-        for (int j = 0; j < 4; j++) sw |= uint32_t(st.swap_ras[j]) << (j * 2) | uint32_t(st.swap_tex[j]) << (8 + j * 2);
-        put(sw);
-        put(st.ind);
-    }
-    put(uint32_t(c.nind));
-    for (int i = 0; i < c.nind; i++)
-        put(uint32_t(c.ind_map[i]) | uint32_t(c.ind_coord[i]) << 4 | uint32_t(c.ind_ss[i]) << 8 | uint32_t(c.ind_ts[i]) << 12);
-    put(c.atest_always ? 0xFFFFFFFFu : (c.alpha_cmp >> 16));
-    put(c.const_alpha_en);
-    put(uint32_t(c.fog_sel) | uint32_t(c.fog_proj) << 8 | uint32_t(zsnap) << 16);
-}
-
 // ------------------------------------------------------------------ shader cache
 // Compiling a TEV program takes tens of milliseconds on some drivers, and the game meets new TEV setups mid-level
 // (a visible hitch each time). Linked programs are saved as driver binaries (ARB_get_program_binary) under
@@ -1568,60 +1167,6 @@ void init_shader_cache() {
 
 // Inverse of program_key: the setup a key was made from (the fields the shader generators read; the rest zero).
 // False when the key doesn't decode to exactly itself (another key format).
-bool decode_program_key(const std::string& k, DrawCfg& c, int& ntex, bool& zsnap, GpuVcfg& vc) {
-    size_t pos = 0;
-    bool ok = true;
-    auto get = [&]() -> uint32_t {
-        uint32_t v = 0;
-        if (pos + 4 > k.size()) { ok = false; return 0; }
-        memcpy(&v, k.data() + pos, 4);
-        pos += 4;
-        return v;
-    };
-    c = DrawCfg{};
-    vc = GpuVcfg{};
-    vc.mode = get();
-    if (vc.mode > 1) return false;
-    if (vc.mode == 1) {
-        vc.attrs = get(); vc.ntg = get(); vc.dual = get(); vc.lchans = get();
-        if (vc.ntg > 8 || vc.lchans > 2) return false;
-        for (uint32_t t = 0; t < vc.ntg; t++) vc.tg[t] = get();
-        for (int ch = 0; ch < 2; ch++)
-            for (int part = 0; part < 2; part++) vc.lp[ch][part] = get();
-    }
-    c.stages = int(get());
-    ntex = int(get());
-    if (c.stages < 1 || c.stages > 16 || ntex < 0 || ntex > 8) return false;
-    for (int i = 0; i < c.stages && ok; i++) {
-        StageCfg& st = c.st[i];
-        st.cenv = get(); st.aenv = get();
-        uint32_t w = get();
-        st.texmap = int(w & 0xF); st.texcoord = int(w >> 4 & 0xF); st.tex_enabled = w >> 8 & 1; st.ras_chan = int(w >> 9) - 1;
-        w = get();
-        st.kcsel = w & 0xFF; st.kasel = w >> 8;
-        w = get();
-        for (int j = 0; j < 4; j++) { st.swap_ras[j] = int(w >> (j * 2) & 3); st.swap_tex[j] = int(w >> (8 + j * 2) & 3); }
-        st.ind = get();
-    }
-    c.nind = int(get());
-    if (c.nind < 0 || c.nind > 4) return false;
-    for (int i = 0; i < c.nind; i++) {
-        uint32_t w = get();
-        c.ind_map[i] = uint8_t(w & 0xF); c.ind_coord[i] = uint8_t(w >> 4 & 0xF);
-        c.ind_ss[i] = uint8_t(w >> 8 & 0xF); c.ind_ts[i] = uint8_t(w >> 12 & 0xF);
-    }
-    uint32_t a = get();
-    c.atest_always = a == 0xFFFFFFFFu;
-    c.alpha_cmp = c.atest_always ? 0 : a << 16;
-    c.const_alpha_en = get() != 0;
-    uint32_t f = get();
-    c.fog_sel = uint8_t(f & 0xFF); c.fog_proj = uint8_t(f >> 8 & 0xFF); zsnap = f >> 16 & 1;
-    if (!ok || pos != k.size()) return false;
-    std::string again;
-    program_key(again, c, ntex, zsnap, vc);
-    return again == k;
-}
-
 // ------------------------------------------------------------------ shader setups: pre-warming, background compiles
 // A TEV / vertex setup met for the first time needs its program compiled, and the frame waited for it: 5-30 ms per
 // program on desktop drivers, a visible freeze above 60 fps when a new area or effect came into view (issue #9).
@@ -1804,7 +1349,7 @@ Program* make_program(const std::string& key, const DrawCfg& c, int ntex, bool z
     const char* prev_phase = g_phase;
     g_phase = "compile shader";
     auto t0 = std::chrono::steady_clock::now();
-    std::string vs = vc.mode == 1 ? gen_vs_tl(vc) : gen_vs(ntex), fs = gen_fs(c, ntex, zsnap);
+    std::string vs = vc.mode == 1 ? gx::gen_vs_tl(vc) : gx::gen_vs(ntex), fs = gx::gen_fs(c, ntex, zsnap);
     uint64_t h = fnv1a(fs.data(), fs.size(), fnv1a(vs.data(), vs.size()));
     p.prog = load_cached_program(h);
     bool ready = p.prog != 0;
@@ -1910,43 +1455,6 @@ const char* kCopyFS =
     "  }\n"
     "}\n";
 
-// Encode an EFB texel (RGBA8) as copy format `copy`, then decode it as texture format `tex`, exactly like the
-// CPU copy encoder and texture decoder do.
-#define SSNE_REINT_FUNC \
-    "int e4(int v) { return v * 17; }\nint e5(int v) { return (v << 3) | (v >> 2); }\nint e6(int v) { return (v << 2) | (v >> 4); }\n" \
-    "int e3(int v) { return (v << 5) | (v << 2) | (v >> 1); }\n" \
-    "vec4 reint(vec4 texel, ivec4 u_mode) {\n" \
-    "  ivec4 p = ivec4(floor(texel * 255.0 + 0.5));\n" \
-    "  int I = u_mode.z != 0 ? clamp((66 * p.r + 129 * p.g + 25 * p.b + 128) / 256 + 16, 0, 255) : p.r;\n" \
-    "  int v = 0; ivec4 rgba8 = ivec4(0);\n" \
-    "  switch (u_mode.x) {\n" \
-    "    case 0: v = I >> 4; break;\n" \
-    "    case 1: case 8: v = I; break;\n" \
-    "    case 2: v = ((p.a >> 4) << 4) | (I >> 4); break;\n" \
-    "    case 7: v = p.a; break;\n" \
-    "    case 9: v = p.g; break;\n" \
-    "    case 10: v = p.b; break;\n" \
-    "    case 3: v = (p.a << 8) | I; break;\n" \
-    "    case 11: v = (p.g << 8) | p.r; break;\n" \
-    "    case 12: v = (p.b << 8) | p.g; break;\n" \
-    "    case 4: v = ((p.r >> 3) << 11) | ((p.g >> 2) << 5) | (p.b >> 3); break;\n" \
-    "    case 5: v = p.a >= 224 ? (0x8000 | ((p.r >> 3) << 10) | ((p.g >> 3) << 5) | (p.b >> 3))\n" \
-    "                            : (((p.a >> 5) << 12) | ((p.r >> 4) << 8) | ((p.g >> 4) << 4) | (p.b >> 4)); break;\n" \
-    "    default: rgba8 = p; break;\n" \
-    "  }\n" \
-    "  ivec4 r;\n" \
-    "  switch (u_mode.y) {\n" \
-    "    case 0: { int i = e4(v & 15); r = ivec4(i); break; }\n" \
-    "    case 1: r = ivec4(v & 255); break;\n" \
-    "    case 2: { int i = e4(v & 15); r = ivec4(i, i, i, e4((v >> 4) & 15)); break; }\n" \
-    "    case 3: { int i = v & 255; r = ivec4(i, i, i, (v >> 8) & 255); break; }\n" \
-    "    case 4: r = ivec4(e5((v >> 11) & 31), e6((v >> 5) & 63), e5(v & 31), 255); break;\n" \
-    "    case 5: if ((v & 0x8000) != 0) r = ivec4(e5((v >> 10) & 31), e5((v >> 5) & 31), e5(v & 31), 255);\n" \
-    "            else r = ivec4(e4((v >> 8) & 15), e4((v >> 4) & 15), e4(v & 15), e3((v >> 12) & 7)); break;\n" \
-    "    default: r = rgba8; break;\n" \
-    "  }\n" \
-    "  return vec4(r) / 255.0;\n" \
-    "}\n"
 
 const char* kReinterpretFS =
     "#version 330 core\n"
@@ -1980,47 +1488,9 @@ const char* kFillFS =
     "}\n";
 
 // FXAA (the classic "PC console" variant): blends along edges found from luma contrast, one pass at output size.
-const char* kWideAngleFS=R"GLSL(#version 330 core
-uniform sampler2D u_color, u_depth;
-uniform vec4 u_rect;   // destination origin (pixels), viewport size
-uniform vec2 u_angle;  // tan(half horizontal field), Panini distance
-out vec4 o;
-void main() {
-    vec2 ndc=2.0*(gl_FragCoord.xy-u_rect.xy)/u_rect.zw-1.0;
-    float t=u_angle.x, d=u_angle.y;
-    float edge=1.0+d*sqrt(1.0+t*t);
-    float b=ndc.x/edge;
-    float q=b*t;
-    float x=b*(1.0+d*sqrt(1.0+q*q*(1.0-d*d)))/(1.0-q*q*d*d);
-    float slope=x*t;
-    float y=ndc.y*(1.0+d*sqrt(1.0+slope*slope))/edge;
-    vec2 uv=0.5*(vec2(x,y)+1.0);
-    o=texture(u_color,uv);
-    gl_FragDepth=texture(u_depth,uv).r;
-}
-)GLSL";
 
-const char* kFxaaFS =
-    "#version 330 core\n"
-    "uniform sampler2D u_src;\nuniform vec2 u_rcp;\nout vec4 o;\n"
-    "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
-    "void main() {\n"
-    "  vec2 uv = gl_FragCoord.xy * u_rcp;\n"
-    "  vec3 nw = texture(u_src, uv + vec2(-1.0, -1.0) * u_rcp).rgb, ne = texture(u_src, uv + vec2(1.0, -1.0) * u_rcp).rgb;\n"
-    "  vec3 sw = texture(u_src, uv + vec2(-1.0, 1.0) * u_rcp).rgb, se = texture(u_src, uv + vec2(1.0, 1.0) * u_rcp).rgb;\n"
-    "  vec3 m = texture(u_src, uv).rgb;\n"
-    "  float lnw = luma(nw), lne = luma(ne), lsw = luma(sw), lse = luma(se), lm = luma(m);\n"
-    "  float lmin = min(lm, min(min(lnw, lne), min(lsw, lse))), lmax = max(lm, max(max(lnw, lne), max(lsw, lse)));\n"
-    "  if (lmax - lmin < max(0.0312, lmax * 0.125)) { o = vec4(m, 1.0); return; }  // no edge: keep the pixel\n"
-    "  vec2 dir = vec2(-((lnw + lne) - (lsw + lse)), (lnw + lsw) - (lne + lse));\n"
-    "  float reduce = max((lnw + lne + lsw + lse) * (0.25 / 8.0), 1.0 / 128.0);\n"
-    "  float rcpmin = 1.0 / (min(abs(dir.x), abs(dir.y)) + reduce);\n"
-    "  dir = clamp(dir * rcpmin, vec2(-8.0), vec2(8.0)) * u_rcp;\n"
-    "  vec3 a = 0.5 * (texture(u_src, uv + dir * (1.0 / 3.0 - 0.5)).rgb + texture(u_src, uv + dir * (2.0 / 3.0 - 0.5)).rgb);\n"
-    "  vec3 b = a * 0.5 + 0.25 * (texture(u_src, uv - dir * 0.5).rgb + texture(u_src, uv + dir * 0.5).rgb);\n"
-    "  float lb = luma(b);\n"
-    "  o = vec4((lb < lmin || lb > lmax) ? a : b, 1.0);\n"
-    "}\n";
+
+const std::string kFxaaFS = std::string("#version 330 core\nuniform sampler2D u_src;\nout vec4 o;\n") + gx::kFxaaBody;
 
 // ------------------------------------------------------------------ state mapping
 GLenum blend_factor(uint32_t f, bool src, bool dst_alpha) {
@@ -2129,229 +1599,6 @@ double flat_plane_depth(const GpuFrame& f, const GpuCmd& cmd, const GpuState& st
     return on_near ? zr[0] : on_far ? zr[1] : -1;
 }
 
-struct A9SkyBounds {
-    float u_min = 1e6f, u_max = -1e6f, v_min = 1e6f, v_max = -1e6f;
-    unsigned corners = 0;
-    bool valid = false;
-};
-constexpr float a9_sky_epsilon = .001f;
-
-// Evaluate the actual first direct GPU texgen used by these draws, as gen_vs_tl does.
-// A changed texgen/source falls back to original addressing.
-A9SkyBounds a9_sky_bounds(const GpuFrame& f, const GpuCmd& cmd, const GpuVcfg& vc, const GpuXf& xf) {
-    A9SkyBounds bounds;
-    if (vc.mode != 1 || !vc.ntg || !cmd.vcount || cmd.vcount > 64 || !cmd.idx_count ||
-        size_t(cmd.idx_first) + cmd.idx_count > f.idx.size() ||
-        cmd.vtx_off + size_t(cmd.vcount) * cmd.stride > f.vtx.size()) return bounds;
-    const uint32_t tg = vc.tg[0], src = (tg >> 3) & 31;
-    if ((tg & 7) != 0 || src < 5 || src > 12) return bounds;
-    const auto layout = gpu_vtx_layout(vc.attrs);
-    const int offset = layout.tc[src - 5];
-    if (offset < 0 || unsigned(offset) + 8 > cmd.stride) return bounds;
-    const bool stq = tg & (1u << 8), normalize = tg & (1u << 10);
-    const auto row = [](const float* mat, int r, float s, float t, float q) {
-        mat += r * 4;
-        return mat[0] * s + mat[1] * t + mat[2] * q + mat[3];
-    };
-    for (uint32_t i = 0; i < cmd.idx_count; ++i) {
-        const uint32_t vertex = f.idx[cmd.idx_first + i];
-        if (vertex >= cmd.vcount) return {};
-        float uv[2];
-        memcpy(uv, f.vtx.data() + cmd.vtx_off + size_t(vertex) * cmd.stride + offset, sizeof uv);
-        float s = row(xf.tm[0], 0, uv[0], uv[1], 1.f);
-        float t = row(xf.tm[0], 1, uv[0], uv[1], 1.f);
-        float q = stq ? row(xf.tm[0], 2, uv[0], uv[1], 1.f) : 1.f;
-        if (vc.dual) {
-            if (normalize) {
-                const float length = std::sqrt(s * s + t * t + q * q);
-                if (length > 0) { s /= length; t /= length; q /= length; }
-            }
-            const float s2 = row(xf.pm[0], 0, s, t, q), t2 = row(xf.pm[0], 1, s, t, q);
-            q = stq ? row(xf.pm[0], 2, s, t, q) : 1.f;
-            s = s2; t = t2;
-        }
-        if (!std::isfinite(q) || std::abs(q) < 1e-6f) return {};
-        const float u = s / q, v = t / q;
-        if (!std::isfinite(u) || !std::isfinite(v)) return {};
-        bounds.u_min = std::min(bounds.u_min, u); bounds.u_max = std::max(bounds.u_max, u);
-        bounds.v_min = std::min(bounds.v_min, v); bounds.v_max = std::max(bounds.v_max, v);
-        const int col = std::abs(u) <= a9_sky_epsilon ? 0 : std::abs(u - 1.f) <= a9_sky_epsilon ? 1 : -1;
-        const int row = std::abs(v + 1.f) <= a9_sky_epsilon ? 0 : std::abs(v) <= a9_sky_epsilon ? 1 : -1;
-        if (col >= 0 && row >= 0) bounds.corners |= 1u << (row * 2 + col);
-    }
-    bounds.valid = true;
-    return bounds;
-}
-
-bool a94_sky_context(const GpuCmd& cmd, const GpuState& st, GLuint selected) {
-    const auto& c = st.cfg;
-    if (!selected || !cmd.zsnap || c.nind || c.su_s[0] != 512.f || c.su_t[0] != 512.f ||
-        c.wrap_s[0] != 1 || c.wrap_t[0] != 1 || !c.linear[0] || c.min_filter[0] != 4 ||
-        !c.stages || !c.st[0].tex_enabled) return false;
-    if (std::find(std::begin(g_a94_sky_handles), std::end(g_a94_sky_handles), selected) == std::end(g_a94_sky_handles))
-        return false;
-    for (int i = 0; i < c.stages; ++i) {
-        const auto& stage = c.st[i];
-        if (stage.ind || (stage.tex_enabled && (stage.texmap != 0 || stage.texcoord != 0))) return false;
-    }
-    return true;
-}
-
-bool a94_negative_sky_uv(const A9SkyBounds& uv) {
-    constexpr float epsilon = a9_sky_epsilon;
-    return uv.valid && uv.u_min >= -epsilon && uv.u_max <= 1.f + epsilon &&
-           uv.v_min >= -1.f - epsilon && uv.v_max <= epsilon && uv.v_min < -epsilon;
-}
-
-// The +Z HD key may be submitted with another primitive using the same sampler
-// and texture. Only separate an exact indexed corner quad from a mixed command.
-uint32_t a94_find_sky_quad(const GpuFrame& f, const GpuCmd& cmd, const GpuState& st) {
-    if (cmd.idx_count < 9 || cmd.idx_count > 192 || size_t(cmd.idx_first) + cmd.idx_count > f.idx.size())
-        return cmd.idx_count;
-    for (uint32_t offset = 0; offset + 6 <= cmd.idx_count; offset += 3) {
-        const uint32_t* index = f.idx.data() + cmd.idx_first + offset;
-        if (index[0] != index[3] || index[2] != index[4]) continue;
-        GpuCmd quad = cmd;
-        quad.idx_first += offset;
-        quad.idx_count = 6;
-        const auto bounds = a9_sky_bounds(f, quad, st.vcfg, st.xf);
-        if (bounds.corners == 0xf && a94_negative_sky_uv(bounds)) return offset;
-    }
-    return cmd.idx_count;
-}
-
-void a94_sky_normalize(const GpuVcfg& vc, GpuXf& xf) {
-    // Applying t' = t + q keeps interpolation and derivatives in the old period.
-    // The projected coordinate then becomes V+1 immediately before clamp.
-    float* matrix = vc.dual ? xf.pm[0] : xf.tm[0];
-    if (vc.tg[0] & (1u << 8)) {
-        for (int i = 0; i < 4; ++i) matrix[4 + i] += matrix[8 + i];
-    } else {
-        matrix[7] += 1.f;
-    }
-}
-
-
-constexpr int a114_detect = -2;
-constexpr int a114_stock = -1;
-constexpr int a114_signed_floor = 5;
-
-struct A114Quad {
-    unsigned xyz_corner[4];
-    float uv[4][2];
-};
-constexpr float a114_native_v_bias = 1.f / 2048.f;
-constexpr float a114_uv_epsilon = .0002f;
-constexpr A114Quad a114_quad(unsigned a, unsigned b, unsigned c, unsigned d) {
-    return {{a, b, c, d}, {{1.f, a114_native_v_bias}, {0.f, 0.f}, {0.f, -1.f}, {1.f, -1.f}}};
-}
-// World-corner number = x + 2*y + 4*z, with 0 for each minimum axis value.
-// The Clevel5 donors in this order correspond to z-min, x-max, z-max, x-min, cap.
-constexpr A114Quad a114_geometry[] = {
-    a114_quad(0, 1, 3, 2),
-    a114_quad(1, 5, 7, 3),
-    a114_quad(5, 4, 6, 7),
-    a114_quad(4, 0, 2, 6),
-    a114_quad(6, 2, 3, 7),
-    {{0, 4, 5, 1}, {{1.f, -1.8330078125f}, {1.f, -.16650390625f},
-                     {0.f, -.16650390625f}, {0.f, -1.8330078125f}}},
-};
-
-bool a114_matches_quad(const GpuFrame& f, const GpuCmd& cmd, const GpuState& st,
-                       uint32_t offset, const A114Quad& expected) {
-    const int raw_pos = gpu_vtx_layout(st.vcfg.attrs).rpos;
-    const size_t first = size_t(cmd.idx_first) + offset;
-    if (raw_pos < 0 || unsigned(raw_pos) + 12 > cmd.stride || offset + 6 > cmd.idx_count ||
-        first + 6 > f.idx.size() || cmd.vtx_off + size_t(cmd.vcount) * cmd.stride > f.vtx.size())
-        return false;
-    const uint32_t* indices = f.idx.data() + first;
-    if (indices[0] != indices[3] || indices[2] != indices[4]) return false;
-    constexpr unsigned locations[] = {0, 1, 2, 5};
-    GpuCmd one = cmd;
-    one.idx_count = 1;
-    for (unsigned i = 0; i < std::size(locations); ++i) {
-        const unsigned location = locations[i], vertex = indices[location];
-        if (vertex >= cmd.vcount) return false;
-        const auto corner = expected.xyz_corner[i];
-        float p[3];
-        memcpy(p, f.vtx.data() + cmd.vtx_off + size_t(vertex) * cmd.stride + raw_pos, sizeof p);
-        const float x = corner & 1 ? 1885.f : 1635.f;
-        const float y = corner & 2 ? 256.f : 106.f;
-        const float z = corner & 4 ? -67.f : -317.f;
-        if (!(std::abs(p[0] - x) <= .001f && std::abs(p[1] - y) <= .001f && std::abs(p[2] - z) <= .001f))
-            return false;
-        one.idx_first = uint32_t(first + location);
-        const auto uv = a9_sky_bounds(f, one, st.vcfg, st.xf);
-        if (!uv.valid || std::abs(uv.u_min - expected.uv[i][0]) > a114_uv_epsilon ||
-            std::abs(uv.v_min - expected.uv[i][1]) > a114_uv_epsilon) return false;
-    }
-    return true;
-}
-
-bool a114_draw_context(const GpuCmd& cmd, const GpuState& st, const Texture& texture) {
-    const auto& c = st.cfg;
-    if (!cmd.zsnap || !st.perspective || st.local_ui || st.vcfg.mode != 1 || st.vcfg.ntg != 1 ||
-        st.vcfg.tg[0] != 40 || !(st.vcfg.attrs & VA_RPOS) || texture.efb_copy >= 0 ||
-        c.nind || c.su_s[0] != float(texture.w) || c.su_t[0] != float(texture.h) ||
-        c.wrap_s[0] != 1 || c.wrap_t[0] != 1 || !c.linear[0] || !c.stages || !c.st[0].tex_enabled)
-        return false;
-    for (int i = 0; i < c.stages; ++i) {
-        const auto& stage = c.st[i];
-        if (stage.ind || (stage.tex_enabled && (stage.texmap != 0 || stage.texcoord != 0))) return false;
-    }
-    return true;
-}
-
-bool a114_expected_stock(const Texture& texture, bool cap) {
-    // Hash the two known original pixel arrays only after a signed geometry
-    // match, once per decoded Texture identity.
-    static std::array<std::pair<uint64_t, bool>, 2> known{};
-    auto& [id, valid] = known[cap];
-    if (id == texture.id && id != 0) return valid;
-    id = texture.id;
-    constexpr const char* signature[] = {
-        "gx1_256x256_9aeabf700384dbe4.tga", "gx1_256x256_d8e5181643fbc791.tga",
-    };
-    valid = gx::hd::filename(texture.w, texture.h, texture.rgba) == signature[cap];
-    return valid;
-}
-
-struct A114DrawGroup {
-    std::array<int, 3> face{};
-    unsigned count = 0;
-};
-
-A114DrawGroup a114_draw_group(const GpuFrame& f, const GpuCmd& cmd, const GpuState& st) {
-    const auto* texture = st.cfg.tex[0];
-    // The recorder checks the exact BP format before including raw positions.
-    // The regular RAM decoder does not populate Texture::tex_fmt.
-    if (!texture || !texture->pack_candidate) return {};
-    const bool white = texture->w == 2 && texture->h == 2;
-    const bool sky = texture->w == 256 && texture->h == 256;
-    if (!(white || sky) || !((cmd.idx_count == 6 && cmd.vcount == 4) ||
-                            (cmd.idx_count == 12 && cmd.vcount == 8) ||
-                            (cmd.idx_count == 18 && cmd.vcount == 12)) ||
-        !a114_draw_context(cmd, st, *texture)) return {};
-    const auto matches = [&](unsigned offset, int face) {
-        return a114_matches_quad(f, cmd, st, offset, a114_geometry[face]);
-    };
-    if (white && st.cfg.min_filter[0] == 4 && texture->rgba.size() == 4 &&
-        std::all_of(texture->rgba.begin(), texture->rgba.end(), [](uint32_t p) { return p == 0xffffffffu; })) {
-        if (cmd.idx_count == 12 && matches(0, a114_signed_floor) && matches(6, 2))
-            return {{a114_signed_floor, 2}, 2};
-        if (cmd.idx_count == 6 && matches(0, 2)) return {{2}, 1};
-        return {};
-    }
-    if (!sky || texture->rgba.size() != 256u * 256u || st.cfg.min_filter[0] != 6) return {};
-    if (cmd.idx_count == 18 && matches(0, 3) && matches(6, 0) && matches(12, 1) &&
-        a114_expected_stock(*texture, false)) return {{3, 0, 1}, 3};
-    if (cmd.idx_count != 6) return {};
-    for (int face : {0, 1, 3, 4}) {
-        if (matches(0, face) && a114_expected_stock(*texture, face == 4)) return {{face}, 1};
-    }
-    return {};
-}
-
 void a114_log_inherited_draw(int face) {
     static const bool trace = std::getenv("SSNE_TEST_HIDDEN") && std::getenv("SSNE_HD_TEST_MATCH_LOG");
     if (!trace || (g_a114_observed_faces & (1u << face))) return;
@@ -2417,7 +1664,9 @@ void run_draw(const GpuFrame& f, const GpuCmd& cmd, int panorama = a114_detect, 
             }
         }
         if (panorama >= 0) a114_log_inherited_draw(panorama);
-        if (g_a94_sky_resident && (p->used_texture_mask & 1u) && a94_sky_context(cmd, st, tex[0])) {
+        if (g_a94_sky_resident && (p->used_texture_mask & 1u) && a94_sky_context(cmd, st,
+                std::find(std::begin(g_a94_sky_handles), std::end(g_a94_sky_handles), tex[0]) != std::end(g_a94_sky_handles) &&
+                tex[0] != 0)) {
             a94_sky_fixed = a94_negative_sky_uv(a9_sky_bounds(f, cmd, st.vcfg, st.xf));
             if (!a94_sky_fixed) {
                 const uint32_t quad = a94_find_sky_quad(f, cmd, st);
@@ -3050,7 +2299,7 @@ bool gpu_renderer_init(void* (*getproc)(const char*), int scale, std::string& er
     uint32_t white = 0xFFFFFFFFu;
     g_white = make_tex(1, 1, RGBA8, RGBA, UNSIGNED_BYTE, &white);
     g_copy_prog = link(kFullscreenVS, kCopyFS);
-    g_wide_angle_prog=link(kFullscreenVS,kWideAngleFS);
+    g_wide_angle_prog=link(kFullscreenVS,gx::kWideAngleFS);
     if(g_wide_angle_prog) {
         UseProgram(g_wide_angle_prog);
         Uniform1i(GetUniformLocation(g_wide_angle_prog,"u_color"),0);
@@ -3058,7 +2307,7 @@ bool gpu_renderer_init(void* (*getproc)(const char*), int scale, std::string& er
         g_wide_angle_rect=GetUniformLocation(g_wide_angle_prog,"u_rect");
         g_wide_angle_params=GetUniformLocation(g_wide_angle_prog,"u_angle");
     }
-    g_fxaa_prog = link(kFullscreenVS, kFxaaFS);
+    g_fxaa_prog = link(kFullscreenVS, kFxaaFS.c_str());
     {
         char fs[1024];
         snprintf(fs, sizeof(fs), kFillFS, kFillW, kFillH);
@@ -3135,22 +2384,58 @@ bool gx_set_hd_texture_max_scale(const std::string& value) {
     return true;
 }
 
+bool hud_hd_digits_enabled() {
+    return g_hd_requested.load(std::memory_order_relaxed);
+}
+
+bool load_hd_digits(int& width, int& height, std::vector<uint32_t>& rgba) {
+    const auto settings = gx::hd::texture_settings();
+    gx::hd::Image image;
+    if (!settings.enabled || settings.directory.empty() ||
+        !gx::hd::load(settings.directory / "gx1_512x256_afbcfe0d247780c8.tga",
+                      hand_grenade_digit_atlas_width, hand_grenade_digit_atlas_height, image)) return false;
+    gx::hd::limit_upload_scale(image,hand_grenade_digit_atlas_width,hand_grenade_digit_atlas_height,settings.upload_scale);
+    if (image.w <= hand_grenade_digit_atlas_width) return false;
+    width=image.w;
+    height=image.h;
+    rgba=std::move(image.rgba);
+    fprintf(stderr,"[hud] HD digit atlas %dx%d\n",width,height);
+    return true;
+}
+
 void gx_set_hd_textures(bool enabled) {
     g_hd_requested.store(enabled, std::memory_order_relaxed);
 }
 
+gx::hd::TextureSettings gx::hd::texture_settings() {
+    const std::lock_guard lock(g_hd_level_mutex);
+    return {g_hd_directory, g_hd_queued_level, hd_upload_scale(), g_hd_requested.load(std::memory_order_relaxed)};
+}
+
 namespace gx {
 bool gpu_capture_a114_sky_positions() {
-    return g_a114_capture_sky_raw.load(std::memory_order_relaxed);
+    return g_a114_capture_sky_raw.load(std::memory_order_relaxed) ||
+           hd_sky::vulkan_capture_raw_positions.load(std::memory_order_relaxed);
 }
 } // namespace gx
 
 void gx_queue_hd_texture_level(const std::string& level) {
+    if (native_survival_importing_resources()) return;
     auto name = gx::hd::level_name(level);
     if (name.empty()) return;
     const std::lock_guard lock(g_hd_level_mutex);
-    if (g_hd_queued_level == name) return;
-    if (name != "alevel11_4") g_a114_capture_sky_raw.store(false, std::memory_order_relaxed);
+    const bool custom = name.starts_with("custom_");
+    if (custom) {
+        const auto base = gc::custom::hd_level_aliases.resolve(name);
+        fprintf(stderr, "[hd-textures] map %s uses %s\n", name.c_str(), base.c_str());
+        name = base;
+    }
+    if (g_hd_queued_level == name && g_hd_queued_custom == custom) return;
+    g_hd_queued_custom = custom;
+    if (name != "alevel11_4") {
+        g_a114_capture_sky_raw.store(false, std::memory_order_relaxed);
+        gx::hd_sky::vulkan_capture_raw_positions.store(false, std::memory_order_relaxed);
+    }
     g_hd_queued_level = std::move(name);
     g_hd_level_pending = true;
 }
@@ -3158,6 +2443,7 @@ void gx_queue_hd_texture_level(const std::string& level) {
 bool gpu_renderer_run(int max_frames) {
     if (!g_ready) return false;
     update_hd_pack();
+    pump_level_images();
     perf::detail::Frame presentation_frame(perf::detail::Presentation);
     poll_pending();
     preload_weapon_effects();
@@ -3202,6 +2488,7 @@ int gpu_renderer_scale() { return g_native_h > 0 ? std::max(1, int(std::lround(g
 int gpu_renderer_native() { return g_native_h; }
 
 WideAngleProjection gpu_renderer_wide_angle(){return g_presented_wide_angle;}
+void gpu_renderer_set_wide_angle_projection(WideAngleProjection projection) { g_presented_wide_angle=projection; }
 void gpu_renderer_set_widescreen(float) {}  // per frame now (GpuFrame::wide)
 
 GpuOutput gpu_renderer_output() {

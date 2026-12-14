@@ -71,6 +71,9 @@ private:
     std::atomic<uint64_t> local_ui_pad_{0x808080800000ull};
     std::atomic<bool> survival_enabled_{false};
     SurvivalController survival_;
+    std::array<shop::Wallet,max_players> wallets_{};
+    std::array<uint64_t,max_players> shop_kills_{};
+    bool shop_active_=false,shop_powerups_=false;
     double survival_clock_ms_=0;
     uint64_t survival_clock_tick_=0,survival_native_epoch_=0;
     uint32_t survival_spawn_counter_=0,survival_kills_=0;

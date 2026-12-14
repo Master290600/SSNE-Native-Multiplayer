@@ -29,8 +29,8 @@ inline void draw_damage_number(ImDrawList& draw, HudDigits& digits, ImVec2 cente
 
 inline void draw_kill_row(ImDrawList& draw, const GameViewRect& image,
                           const ssne::combat_hud::Event& event, std::string name,
-                          float right, float top, float scale, int alpha) {
-    const float icon_width = 44.f * scale, icon_height = 22.f * scale;
+                          float right, float top, float scale, int alpha, const HandGrenadeHud& grenade) {
+    const float icon_width = 64.f * scale, icon_height = 26.f * scale;
     const float gap = 9.f * scale, inset = 12.f * scale;
     const float row_height = 35.f * scale, cut = 7.f * scale;
     const float font_size = 19.f * scale;
@@ -66,14 +66,15 @@ inline void draw_kill_row(ImDrawList& draw, const GameViewRect& image,
         draw.AddText(font, font_size, pos, color, value.c_str());
     };
     text(start, name, IM_COL32(255, 213, 67, alpha));
-    draw_combat_weapon(draw, icon, scale, event.weapon, alpha);
+    hud_icons::draw_weapon(draw, {icon.x + icon_width * .5f, icon.y + icon_height * .5f},
+                           {icon_width, icon_height}, event.weapon, alpha, grenade);
     text(end, enemy, IM_COL32(255, 231, 197, alpha));
 }
 
 inline void draw_combat_hud(ImDrawList& draw, const GameViewRect& image,
                             const std::vector<ssne::combat_hud::Event>& events,
                             unsigned local_player, bool numbers, bool feed,
-                            const std::array<std::string, 8>& names, HudDigits& digits) {
+                            const std::array<std::string, 8>& names, HandGrenadeHud& grenade) {
     using namespace ssne::combat_hud;
     const auto now = Clock::now();
     const auto camera = numbers ? ssne::mod_view_camera() : std::nullopt;
@@ -112,14 +113,14 @@ inline void draw_combat_hud(ImDrawList& draw, const GameViewRect& image,
                 if (rect.y >= image.y && drawn_numbers < number_bounds.size()) {
                     number_bounds[drawn_numbers++] = rect;
                     center.y = rect.y + height * .5f;
-                    draw_damage_number(draw, digits, center, amount, scale, event.kill, alpha);
+                    draw_damage_number(draw, grenade.digits(), center, amount, scale, event.kill, alpha);
                 }
             }
         }
         if (feed && event.kill && age < feed_lifetime && rows < 5) {
             const auto& name = names[event.player];
             const int alpha = int(255.f * std::clamp(std::chrono::duration<float>(feed_lifetime - age).count(), 0.f, 1.f));
-            draw_kill_row(draw, image, event, name.empty() ? "Sam" : name, right, row_y, scale, alpha);
+            draw_kill_row(draw, image, event, name.empty() ? "Sam" : name, right, row_y, scale, alpha, grenade);
             row_y += 40.f * scale;
             ++rows;
         }

@@ -641,7 +641,7 @@ void audio_push_ai(const uint8_t* src, uint32_t frames, uint32_t rate) {
             for(unsigned i=0;i<frames*4;i+=2)nonzero+=(src[i]!=0 || src[i+1]!=0);
             if(captured-last_report>=rate*2) {
                 last_report=captured;fflush(pcm);
-                log_message("[coop-music-pcm] rate="+std::to_string(rate)+" frames="+std::to_string(captured)+" nonzero_samples="+std::to_string(nonzero)+" current_track="+std::to_string(mem_read32(0x802DCD10))+" speech_track="+std::to_string(native_speech_playing_track()));
+                log_message("[coop-music-pcm] rate="+std::to_string(rate)+" frames="+std::to_string(captured)+" nonzero_samples="+std::to_string(nonzero)+" current_track="+std::to_string(mem_read32(0x802DCD10))+" background_running="+std::to_string(native_background_music_running())+" speech_track="+std::to_string(native_speech_playing_track()));
             }
             if(captured==frames)if(auto* info=fopen("audio-music.rate","w")){fprintf(info,"%u\n",rate);fclose(info);}
         }

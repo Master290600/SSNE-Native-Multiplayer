@@ -22,7 +22,11 @@ inline constexpr std::array<HudDigitRect, 10> hand_grenade_digit_rects{{
     {449, 112, 475, 145},
 }};
 
+bool hud_hd_digits_enabled();
+bool load_hd_digits(int& width, int& height, std::vector<uint32_t>& rgba);
+
 // RGBA8 copy of the validated atlas from the running game, before prompt edits.
 std::shared_ptr<const std::vector<uint32_t>> hand_grenade_digit_atlas();
+std::shared_ptr<const std::vector<uint32_t>> original_shop_atlas();
 
 } // namespace ssne

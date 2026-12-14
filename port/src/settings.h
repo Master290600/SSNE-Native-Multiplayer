@@ -39,7 +39,7 @@ const char* action_name(int a);   // "Move forward", "A (jump / select)", ...
 const char* action_id(int a);     // ini key suffix: "move_up", "a", ...
 
 // Local multiplayer shortcuts are separate from emulated GameCube controls.
-enum MultiplayerAction : int { MP_CHAT, MP_PING, MP_ROSTER, MP_AFK, MP_COUNT };
+enum MultiplayerAction : int { MP_CHAT, MP_PING, MP_ROSTER, MP_AFK, MP_SHOP, MP_COUNT };
 const char* multiplayer_action_name(int a);
 const char* multiplayer_action_id(int a);
 
@@ -49,7 +49,7 @@ constexpr int kMinFpsLimit = 40;
 
 struct Settings {
     // Graphics
-    std::string renderer = "gpu";  // "gpu" (OpenGL), "vulkan" or "software"; applies on restart
+    std::string renderer = "gpu";  // "gpu" (OpenGL), "vulkan-native", "zink" or "software"; applies on restart
     int scale = 0;                 // GPU internal resolution 1..8, 0 = automatic (fits the window, lowered if the GPU is too
                                    // slow), -1 = native (exactly the size the image is shown at)
     int aspect = 1;                // 0 4:3, 1 16:9, 2 21:9, 3 automatic (the window's)
@@ -122,6 +122,7 @@ struct Settings {
     bool pause_in_menu = true;
     bool pause_unfocused = true;     // pause (and silence) the game while the window is in the background
     bool skip_intros = false;         // boot straight to the main menu (logos, videos and title screen skipped)
+    bool discord_presence = true;     // share the game and elapsed time unless disabled in Players
     int state_slot = 1;              // save state slot used by F5 / F9 (1..5)
     int game_language = -1;          // next start: -1 saved game choice, 0 English, 1 German, 2 French
 

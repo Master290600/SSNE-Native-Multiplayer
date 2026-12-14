@@ -16,6 +16,7 @@ void gx_set_threaded(bool on);
 // command processing reads, such as the frame's widescreen factor, changing). No-op when not threaded.
 void gx_sync();
 // Ordered after the world pass, before the original first-person geometry.
+void gx_set_async_wide_angle(bool enable);
 void gx_record_wide_angle(float tan_half_horizontal, float strength);
 uint16_t gx_pe_read16(uint32_t off);             // 0xCC001000 block
 void gx_pe_write16(uint32_t off, uint16_t v);

@@ -19,7 +19,7 @@ namespace ssne::gx {
 
 namespace {
 
-std::shared_ptr<const std::vector<uint32_t>> original_hud_digits;
+std::shared_ptr<const std::vector<uint32_t>> original_hud_digits, original_shop_icons;
 
 inline uint32_t rgba(uint32_t r, uint32_t g_, uint32_t b, uint32_t a) { return r | (g_ << 8) | (b << 16) | (a << 24); }
 inline uint32_t exp5(uint32_t v) { return (v << 3) | (v >> 2); }
@@ -427,6 +427,14 @@ const Texture* get_texture(int map) {
             if (decoder_buffer) t->pack_candidate = false;
             counters.textures_decoded++;
         }
+        // PAL Data.ssg hud_alpha. Verify the GX RGB5A3 data before any
+        // HD replacement, and retain a single immutable UI-thread copy.
+        if (w == 512 && h == 512 && fmt == 5 && src.h(428000) == 0xca52 &&
+            src.h(428002) == 0xce72 && src.h(410004) == 0x8000 &&
+            !std::atomic_load_explicit(&original_shop_icons, std::memory_order_relaxed)) {
+            std::atomic_store_explicit(&original_shop_icons,
+                std::make_shared<const std::vector<uint32_t>>(t->rgba), std::memory_order_release);
+        }
         if (prompt_candidate_size(w, h) && levels == 0) {
             if (t->pack_candidate) t->hd_prompt_key = hd::pal_prompt_atlas_key(w, h, t->rgba);
             if (t->hd_prompt_key && std::string_view(t->hd_prompt_key) == "gx1_512x256_afbcfe0d247780c8.tga" &&
@@ -445,6 +453,10 @@ const Texture* get_texture(int map) {
 } // namespace ssne::gx
 
 namespace ssne {
+std::shared_ptr<const std::vector<uint32_t>> original_shop_atlas() {
+    return std::atomic_load_explicit(&gx::original_shop_icons, std::memory_order_acquire);
+}
+
 std::shared_ptr<const std::vector<uint32_t>> hand_grenade_digit_atlas() {
     return std::atomic_load_explicit(&gx::original_hud_digits, std::memory_order_acquire);
 }

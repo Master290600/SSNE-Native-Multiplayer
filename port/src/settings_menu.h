@@ -40,12 +40,13 @@ struct MenuInfo {
     int crosshair_language = 0;  // 0 English, 1 German, 2 French (the selected game language)
 
     // Save states
-    struct Slot { bool exists = false; std::string when; unsigned tex = 0; int w = 0, h = 0; };
+    struct Slot { bool exists = false; std::string when; uint64_t tex = 0; int w = 0, h = 0; };
     Slot slots[5];
     bool states_available = false;  // the game is running (states can be saved / loaded)
     bool cheats_available = false;  // the game's cheat code was found (verified USA/PAL revision)
     std::string states_dir;
-    bool vulkan_active = false;     // the GPU renderer actually started through Vulkan
+    bool native_vulkan_active = false;
+    bool zink_active = false;       // the active OpenGL driver is Mesa Zink
     ModMenuControls mod_controls;
     int host_speed_percent = 0, host_jump_percent = 0;
 };

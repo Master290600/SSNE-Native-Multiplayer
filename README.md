@@ -17,10 +17,10 @@ game locally from your own supported GameCube disc image.
 
 ## Download and play on Windows
 
-1. Download the Windows x64 launcher ZIP under **Assets** on the [1.2.8.4-beta.1 release page](https://github.com/Master290600/SSNE-Native-Multiplayer/releases/tag/v1.2.8.4-beta.1).
+1. Download the Windows x64 launcher ZIP under **Assets** on the [1.2.9.1 release page](https://github.com/Master290600/SSNE-Native-Multiplayer/releases/tag/v1.2.9.1).
 2. Extract the complete ZIP into a writable folder with a short ASCII path, such as `C:/Games/SSNE`.
 3. Run `SSNE-RECOOP-Native.exe`, select your own European GameCube disc image (G3BP9G, revision 0, English/French/German), and choose **Install Game** or **Build Game**. The package includes the compiler and recompiler.
-4. Choose **Play** or open `SSNE-Native-Game.exe` in the installation folder. Choose **Online** in the main menu to host or join. All participants should use version 1.2.8.4-beta.1 (multiplayer build 267 R15s, protocol 71).
+4. Choose **Play** or open `SSNE-Native-Game.exe` in the installation folder. Choose **Online** in the main menu to host or join. All participants should use version 1.2.9.1 (multiplayer build 269, protocol 72).
 
 **Known issues:** Bots and the Survival game mode may still have bugs.
 
@@ -30,7 +30,7 @@ Choose **Extended** in the campaign's level selection for the 42-stage route. Ea
 
 The launcher includes **Map Editor (Alpha 0.13)**. Open **Map Editor** after building the game to edit a level, place enemies or create triggers. Press **F1** in the editor for a guided exercise in your game language. [Map Editor guide](docs/MAP-EDITOR.md)
 
-To try this beta with an existing installation, close the game and launcher, back up your saves and settings, and extract the complete Windows ZIP into the installation folder. Open `SSNE-RECOOP-Native.exe` and choose **Update Game** or **Build Game**. Both players should use build 267 R15s. The launcher checks the stable releases on GitHub for future updates.
+To use this release with an existing installation, close the game and launcher, back up your saves and settings, and extract the complete Windows ZIP into the installation folder. Open `SSNE-RECOOP-Native.exe` and choose **Update Game** or **Build Game**. Both players should use build 269. The launcher checks the stable releases on GitHub for future updates.
 
 Open **F12 > Game and menu language** for English, German or French. F12 applies the choice immediately. Restart the game to apply the language to the original PAL menus.
 
@@ -85,7 +85,7 @@ size; **14** means 14/32 of that size, rather than 14 fixed screen pixels.
 - A GPU with **OpenGL 3.3** and an up-to-date driver, and about **3 GB** of free disk space.
 - **Linux:** a C++ compiler, which builds the game on your PC. `clang` is recommended (faster), `g++` works too:
   `sudo pacman -S clang` (Arch), `sudo apt install clang` (Debian/Ubuntu), `sudo dnf install clang` (Fedora).
-- **Windows:** the 1.2.8.4-beta.1 launcher package includes the LLVM-MinGW compiler for the local game build.
+- **Windows:** the 1.2.9.1 launcher package includes the LLVM-MinGW compiler for the local game build.
 
 ## How to play
 

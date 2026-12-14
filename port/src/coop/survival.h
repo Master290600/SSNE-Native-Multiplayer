@@ -7,6 +7,7 @@ enum class SurvivalPhase : uint8_t { Waiting,Countdown,Running,Defeat };
 struct SurvivalConfig {
     uint32_t seed=0x53535631u,countdown_ms=5000,wave_ms=30000,restart_ms=15000,spawn_ms=750;
     unsigned alive_cap=32,enemy_multiplier=1;
+    bool chain_waves=false;
 };
 struct SurvivalObservation {
     // Host simulation clock, not wall time or display frames. Reset the
@@ -41,12 +42,14 @@ public:
     // Live host rule: adjust future quota without resetting time, membership
     // or already-authorized native factory tickets. Never deletes live enemies.
     void set_enemy_multiplier(unsigned factor);
+    void set_chain_waves(bool enabled){config_.chain_waves=enabled;}
     const SurvivalState& state()const{return state_;}
     const SurvivalConfig& config()const{return config_;}
     bool playing(unsigned slot,uint64_t generation)const;
 private:
     SurvivalConfig config_{};SurvivalState state_{};
     uint64_t last_ms_=0,phase_started_ms_=0,round_started_ms_=0,next_spawn_ms_=0,next_ticket_=0;
+    uint64_t wave_started_ms_=0,last_spawn_ms_=0;
     uint32_t spawned_wave_=0,failed_wave_=0;
     bool clock_set_=false;
     struct Pending {uint64_t ticket;uint32_t wave;};

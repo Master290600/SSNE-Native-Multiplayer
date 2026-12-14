@@ -16,6 +16,7 @@ struct MultiplayerOptions {
     bool sprint=false; // Gameplay extra; existing sessions remain at original movement speed.
     bool mirrored_levels=false; // Opt-in world presentation; older option files stay unmirrored.
     bool regeneration=false;
+    bool survival_chain_waves=false, survival_shop=false;
 };
 inline bool valid_multiplayer_options(const MultiplayerOptions& o){
     const auto valid_label=[](const std::string& value,unsigned limit){

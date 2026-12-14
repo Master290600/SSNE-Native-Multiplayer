@@ -446,9 +446,28 @@ std::optional<WeaponGaitInput> render_local_movement(PPCContext& context,LocalMo
         auto colliders=std::span<const std::optional<MovementPoint>>{};
         if(std::any_of(peers.begin(),peers.end(),[](const auto& position){return position.has_value();}))
             colliders=peers;
+        // Replaying unacknowledged ticks can ask for the same ground probe
+        // dozens of times. Radius, peers and collision brushes are fixed only
+        // during this sample. Never carry contact data over to the next frame.
+        struct LastGroundProbe {
+            std::array<float,12> inputs{};
+            bool walking=false,valid=false;
+            std::array<float,5> ground{};
+            MovementContact contact{};
+        } probe;
         const auto predicted=command_motion.sample(completed,*native_state,
             commands,command_tune,[&](const MovementPoint& from,const MovementPoint& to,bool walking,
                                     MovementCollisionContext& query)->std::optional<MovementContact>{
+                const auto& g=query.ground_state;
+                const std::array<float,12> inputs{from[0],from[1],from[2],to[0],to[1],to[2],
+                    query.dt,g[0],g[1],g[2],g[3],g[4]};
+                // Compare exact float bits, including signed zeros. Each tick
+                // still advances the controller and consumes its own command.
+                if(probe.valid && probe.walking==walking &&
+                   std::memcmp(probe.inputs.data(),inputs.data(),inputs.size()*sizeof(float))==0){
+                    query.ground_state=probe.ground;
+                    return probe.contact;
+                }
                 ssne::NativeGroundMotionState state{query.ground_state};
                 ssne::NativeGroundMotionResult result;
                 std::string error;
@@ -457,7 +476,11 @@ std::optional<WeaponGaitInput> render_local_movement(PPCContext& context,LocalMo
                 MovementContact contact{result.position,result.grounded};
                 contact.contact_kind=result.contact_kind;contact.sliding=result.sliding;
                 contact.player_contact=result.player_contact;
-                if(result.position!=from)contact.entered_water=local_medium(context,result.position)==1;
+                probe.valid=result.position==from;
+                if(probe.valid){
+                    probe.inputs=inputs;probe.walking=walking;
+                    probe.ground=state.step;probe.contact=contact;
+                }else contact.entered_water=local_medium(context,result.position)==1;
                 return contact;
             },peers);
         const auto axes=native_movement_axes(controls.input.pad.stick_x,controls.input.pad.stick_y);

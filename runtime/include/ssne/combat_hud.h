@@ -92,5 +92,8 @@ public:
 };
 
 inline History authority, replica;
+// Simulation thread only. Count confirmed enemy kills independently of the
+// optional overlay, its display lifetime and its bounded event history.
+inline std::array<uint64_t,8> enemy_kills{};
 
 }
